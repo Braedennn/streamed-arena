@@ -1,6 +1,17 @@
 {
   "appId": "com.streamed.arena",
-  "appName": "Streamed Arena",
+  "appName": "Streamed Arena TV",
   "webDir": ".next-mobile",
-  "backgroundColor": "#070405"
+  "backgroundColor": "#08090c",
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true,
+    "allowNavigation": ["127.0.0.1"]
+  },
+  "plugins": {
+    "Nodejs": {
+      "nodeDir": "nodejs-project",
+      "startMode": "auto"
+    }
+  }
 }

@@ -41,3 +41,30 @@ export function strictModeFromEnvironment(): boolean | null {
   if (OFF.has(env)) return false;
   return null;
 }
+
+/**
+ * True when the app limits outside providers to its primary STRMfree service.
+ *
+ * STRMfree's measured CDN, origin and mirror remain available and lead the
+ * server pool. This switch closes the PPV API; the mirror schedule and the
+ * broadcaster's carrier pages remain as failover behind STRMfree.
+ *
+ * The TV app runs this way.
+ *
+ * It can be set in two ways, the same as strict:
+ *
+ *   ARENA_SCRAPERS_ONLY=1         in the environment (it wins)
+ *   "scrapers_only": true         in the app's own settings file
+ */
+export async function scrapersOnly(): Promise<boolean> {
+  const env = process.env.ARENA_SCRAPERS_ONLY?.trim().toLowerCase();
+  if (env && ON.has(env)) return true;
+  if (env && OFF.has(env)) return false;
+
+  try {
+    const { config } = await personalSources();
+    return config.scrapers_only === true;
+  } catch {
+    return false;
+  }
+}

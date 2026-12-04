@@ -405,8 +405,10 @@ function MultiStreamSlot({
               <p className="text-xs text-ink-400">Not carried here — the arena does not stream this feed.</p>
             </div>
           </div>
-        ) : (pool.state === 'waiting' || fixture.status === 'upcoming') && !directServer ? (
-          /* The feed has not started: there is nothing to host yet. */
+        ) : (pool.state === 'waiting' || fixture.status === 'upcoming') && directServer?.state !== 'ready' ? (
+          /* The feed has not started: there is nothing to host yet. The app's
+             own server is already reading the doors of the match, so the
+             picture starts by itself the moment the feed comes up. */
           <div className="absolute inset-0 grid place-items-center px-6 text-center">
             <div className="space-y-2">
               <p className="text-sm font-semibold text-white">{fixture.title}</p>

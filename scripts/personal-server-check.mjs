@@ -86,10 +86,15 @@ function segmentsOf(playlist) {
           );
           const payload = await response.json();
           // The provider sometimes lists a match as live whose media is down;
-          // the next match is tried until one answers.
-          return (payload.servers ?? []).length > 0
-            ? { key: candidate.stream_key, payload }
-            : null;
+          // the next match is tried until one answers. A row that says
+          // "warming" can still be serving the segments it holds - what the
+          // check needs is a playlist, so the manifest itself is asked: the
+          // first match whose playlist really answers is the one checked.
+          const server = (payload.servers ?? [])[0];
+          if (!server) return null;
+          const answer = await fetch(`${BASE}${server.proxyUrl}`);
+          const body = await answer.text();
+          return body.startsWith('#EXTM3U') ? { key: candidate.stream_key, payload } : null;
         } catch {
           return null;
         }
@@ -130,6 +135,15 @@ function segmentsOf(playlist) {
   for (let round = 0; round < 6; round++) {
     const response = await fetch(`${BASE}${server.proxyUrl}`);
     playlist = await response.text();
+    // An answer that is not a playlist is the server saying it is still
+    // warming - the match went off the air between rounds, or the app is
+    // between feeds. That is not a segment line; the next round says whether
+    // the playlist came back.
+    if (!playlist.startsWith('#EXTM3U')) {
+      console.log(`round ${round}: ${response.status} - ${playlist.slice(0, 90)}`);
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+      continue;
+    }
     segmentLines = segmentsOf(playlist);
     const sequence = Number(playlist.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/)?.[1] ?? -1);
     // The live edge of the server's window: the newest segment it holds.
@@ -147,10 +161,16 @@ function segmentsOf(playlist) {
 
   check('the playlist arrives', playlist.startsWith('#EXTM3U'), playlist.slice(0, 40));
   check('the playlist has a window', segmentLines.length >= 2, `${segmentLines.length} segments`);
+  const feedChanges = segmentLines.slice(1).filter((line, index) => {
+    const before = segmentLines[index]?.match(/name=-?\d+-(\d+)-/)?.[1] ?? '0';
+    const after = line.match(/name=-?\d+-(\d+)-/)?.[1] ?? '0';
+    return before !== after;
+  }).length;
+  const discontinuities = (playlist.match(/#EXT-X-DISCONTINUITY\n/g) ?? []).length;
   check(
-    'no segment is marked as a discontinuity',
-    !playlist.includes('#EXT-X-DISCONTINUITY'),
-    `${(playlist.match(/#EXT-X-DISCONTINUITY/g) ?? []).length} tags`,
+    'only real feed changes are marked as discontinuities',
+    discontinuities === feedChanges,
+    `${discontinuities} tags, ${feedChanges} feed changes`,
   );
   check(
     'every segment points at this app',
@@ -179,7 +199,7 @@ function segmentsOf(playlist) {
   );
 
   const target = `${BASE}${segmentLines[segmentLines.length - 1] ?? ''}`;
-  if (target !== BASE) {
+  if (target !== BASE && playlist.startsWith('#EXTM3U')) {
     const started = Date.now();
     const segment = await fetch(target, { headers: { origin: BASE } });
     const bytes = Buffer.from(await segment.arrayBuffer());

@@ -47,6 +47,9 @@ const ALLOWED_MEDIA = /(^|\.)indianservers\.st$/i;
 /** The referer the door wants. */
 const DOOR_REFERER = 'https://taifood-blog.asia/';
 
+/** How big a segment may be when it is read through the browser. */
+const MAX_MEDIA_BYTES = 64 * 1024 * 1024;
+
 /**
  * Is this a request for media rather than for a playlist?
  *
@@ -54,8 +57,23 @@ const DOOR_REFERER = 'https://taifood-blog.asia/';
  * are the parts of it that are big. The app's own server fetches those; the
  * page only has to keep its playlist.
  */
-function isSegment(url) {
-  return /\.(?:ts|m4s|mp4|webm)(?:\?|$)/i.test(url) || /~tplv[^/]*\.image(?:\?|$)/i.test(url);
+function isSegment(rawUrl, resourceType = '') {
+  if (/\.(?:ts|m4s|mp4|webm)(?:\?|$)/i.test(rawUrl) || /~tplv[^/]*\.image(?:\?|$)/i.test(rawUrl)) {
+    return true;
+  }
+  // This door gives some media segments a .js suffix. Only its media hosts
+  // get that exception, and an actual script is always left alone.
+  if (resourceType === 'script' || !/\.js(?:\?|$)/i.test(rawUrl)) return false;
+  try {
+    return ALLOWED_MEDIA.test(new URL(rawUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Only the duplicate playback inside a resolver window is suppressed. */
+function shouldBlockSegment(details, resolverWindows) {
+  return resolverWindows.has(details.webContentsId) && isSegment(details.url, details.resourceType);
 }
 
 /** How long the page has to ask for its playlist. */
@@ -116,7 +134,7 @@ function freePort() {
  * with the very same headers, is answered 200 here and 403 by a plain
  * network client - so the playlists are read here and handed over.
  */
-function browserFetch(rawUrl, headers = {}) {
+function browserFetch(rawUrl, headers = {}, maxBytes = 0) {
   const { net: electronNet, session } = require('electron');
   return new Promise((resolve, reject) => {
     let request;
@@ -138,8 +156,24 @@ function browserFetch(rawUrl, headers = {}) {
     }, FETCH_TIMEOUT_MS);
 
     const chunks = [];
+    let size = 0;
     request.on('response', (response) => {
-      response.on('data', (chunk) => chunks.push(chunk));
+      response.on('data', (chunk) => {
+        chunks.push(chunk);
+        size += chunk.length;
+        // The media of a door is bounded the way the app's own reads are: a
+        // segment that never ends is a run-away read, and it is cut off here
+        // instead of being downloaded for ever.
+        if (maxBytes > 0 && size > maxBytes) {
+          clearTimeout(timer);
+          try {
+            request.abort();
+          } catch {
+            // The request is already gone.
+          }
+          reject(new Error('the door answered more than a segment'));
+        }
+      });
       response.on('end', () => {
         clearTimeout(timer);
         resolve({
@@ -193,6 +227,8 @@ async function startResolver(options = {}) {
 
   /** The resolutions that are running, by the id of the window asking. */
   const pending = new Map();
+  /** Every hidden window whose duplicate playback may be suppressed. */
+  const resolverWindows = new Set();
   /** The answers already known, by the page they belong to. */
   const cache = new Map();
   /** The pages that are still open, by their address. */
@@ -320,7 +356,7 @@ async function startResolver(options = {}) {
     // whole stream a second time. The app's own server is the one that
     // fetches the media, so the segments are stopped here - the playlist is
     // let through, because the page asks for it again and again.
-    if (isSegment(details.url)) {
+    if (shouldBlockSegment(details, resolverWindows)) {
       callback({ cancel: true });
       return;
     }
@@ -362,8 +398,12 @@ async function startResolver(options = {}) {
       },
     });
 
+    const windowId = win.webContents.id;
+    resolverWindows.add(windowId);
+    win.webContents.once('destroyed', () => resolverWindows.delete(windowId));
+
     const found = new Promise((resolve) => {
-      pending.set(win.webContents.id, { resolve });
+      pending.set(windowId, { resolve });
     });
 
     const started = Date.now();
@@ -658,6 +698,57 @@ async function startResolver(options = {}) {
       return;
     }
 
+    // The media reader: a segment of the door's own playlist, read with the
+    // browser's stack.
+    //
+    // The door reads the client that asks, and it reads the handshake - so
+    // its segments answer the browser the way its playlists do, and the app's
+    // own server fetches them here when the plain client is refused. Only
+    // segments of the door's own hosts are served, and a segment is bounded:
+    // a run-away read is cut off, never downloaded for ever.
+    if (url.pathname === '/media') {
+      const target = url.searchParams.get('url') ?? '';
+      const referer = url.searchParams.get('referer') ?? DOOR_REFERER;
+      let host = '';
+      try {
+        host = new URL(target).hostname;
+      } catch {
+        host = '';
+      }
+      if (!ALLOWED_MEDIA.test(host) || !isSegment(target)) {
+        send(404, { error: 'that address is not one the app reads' });
+        return;
+      }
+      browserFetch(
+        target,
+        {
+          referer,
+          accept: '*/*',
+          'accept-encoding': 'identity',
+        },
+        MAX_MEDIA_BYTES,
+      )
+        .then((answer) => {
+          if (process.env.ARENA_RESOLVER_DEBUG === '1') {
+            process.stdout.write(`[resolver] media ${answer.status} ${answer.body.length}b ${target}\n`);
+          }
+          response.writeHead(answer.status, {
+            'content-type': String(answer.headers['content-type'] ?? 'video/mp2t'),
+            'content-length': answer.body.length,
+            'cache-control': 'no-store',
+            'x-arena-source': target,
+          });
+          response.end(answer.body);
+        })
+        .catch((error) => {
+          if (process.env.ARENA_RESOLVER_DEBUG === '1') {
+            process.stdout.write(`[resolver] media failed: ${error.message} ${target}\n`);
+          }
+          send(502, { error: error.message });
+        });
+      return;
+    }
+
     send(404, { error: 'not found' });
   });
 
@@ -721,7 +812,7 @@ async function runStandalone() {
   });
 }
 
-module.exports = { startResolver, allowedPage, ALLOWED_ORIGINS, ALLOWED_MEDIA };
+module.exports = { startResolver, allowedPage, isSegment, shouldBlockSegment, ALLOWED_ORIGINS, ALLOWED_MEDIA };
 
 /**
  * Is this the resolver's own process?

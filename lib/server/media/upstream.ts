@@ -21,9 +21,11 @@
 // the end of the game.
 
 import { providerReferers } from '@/lib/server/provider';
-import { resolveManifestUrl, resolveServers, type ResolvedServer } from '@/lib/server/streamfree';
+import { isProviderMatch, resolveManifestUrl, resolveServers, type ResolvedServer } from '@/lib/server/streamfree';
 import {
   currentUpstream,
+  doorRank,
+  failoverAllowed,
   MATCH_SLOT,
   newGeneration,
   replaceUpstream,
@@ -32,6 +34,7 @@ import {
   type MediaChannel,
 } from '@/lib/server/media/channels';
 import { personalSourceFor } from '@/lib/server/media/sources';
+import { automaticQualityAllowed } from '@/lib/server/media/quality';
 import { strictMode } from '@/lib/server/mode';
 import { resolveDirectSources } from '@/lib/server/direct/resolve';
 import {
@@ -41,11 +44,11 @@ import {
   type ResolvedSource,
 } from '@/lib/server/sources/resolve';
 import { refreshProviderFeed } from '@/lib/server/sources/providers';
-import { forgetEmbed } from '@/lib/server/sources/providers/embed';
+import { forgetEmbed, isEmbedPage } from '@/lib/server/sources/providers/embed';
 import { resolverForget } from '@/lib/server/resolver';
 
 /** The doors the app knows, in the order it tries them when nothing is known. */
-const BACKEND_ORDER = ['cdn', 'origin', 'mirror'] as const;
+const BACKEND_ORDER = ['cdn', 'externalcdn', 'origin', 'mirror'] as const;
 
 /**
  * How long the app waits before it looks the match up again.
@@ -55,6 +58,10 @@ const BACKEND_ORDER = ['cdn', 'origin', 'mirror'] as const;
  * has to be looked up again by itself, without the user doing anything.
  */
 const RESCUE_INTERVAL_MS = 10_000;
+
+function qualityAllowed(upstream: ChannelUpstream): boolean {
+  return upstream.personal || serviceOf(upstream) === 'ak47live' || automaticQualityAllowed(upstream.quality);
+}
 
 function referersFor(manifestUrl: string): string[] {
   try {
@@ -81,7 +88,9 @@ export interface ResolveUpstreamsOptions {
  */
 export function upstreamOf(source: ResolvedSource): ChannelUpstream | null {
   const candidate = source.candidate;
-  if (!candidate.manifestUrl) return null;
+  // A feed the app can fetch, or a feed whose page the app can open. A feed
+  // that is neither is not a door at all.
+  if (!candidate.manifestUrl && !candidate.identity) return null;
 
   const isDirect = candidate.providerId === 'direct';
   const providerId = candidate.providerId.startsWith('api:')
@@ -93,6 +102,8 @@ export function upstreamOf(source: ResolvedSource): ChannelUpstream | null {
     serverId: `source-${source.id}`,
     manifestUrl: candidate.manifestUrl,
     referers: candidate.referers,
+    requestHeaders: candidate.requestHeaders,
+    guardExternal: candidate.guardExternal,
     personal: false,
     // A free channel is addressed by one address that does not change.
     // A broadcaster's address does change - the app reads the new one
@@ -181,22 +192,34 @@ export async function resolveUpstreams(
     // Two lists, asked at the same time: the provider's own doors of the
     // feed (the CDN, the origin, the mirror) and the feeds every provider
     // publishes for this match. They are all doors to the same game.
+    //
+    // A measured STRMfree door leads; direct scrapers remain the way out when
+    // every STRMfree door stops answering (see doorRank).
     const [pool, resolution] = await Promise.all([
-      resolveServers(options.streamKey).catch(() => null),
+      isProviderMatch(options.streamKey)
+        .then((known) => (known ? resolveServers(options.streamKey) : null))
+        .catch(() => null),
       resolveMatchSources(options.streamKey),
     ]);
+    const doors: { upstream: ChannelUpstream; score: number }[] = [];
     for (const server of pool?.servers ?? []) {
-      upstreams.push(upstreamOfServer(server));
+      if (!automaticQualityAllowed(server.quality)) continue;
+      const upstream = upstreamOfServer(server);
+      doors.push({ upstream, score: doorRank(upstream, server.score, server.alive) });
     }
     for (const source of resolution.sources) {
       const upstream = upstreamOf(source);
-      if (upstream) upstreams.push(upstream);
+      if (upstream && !qualityAllowed(upstream)) continue;
+      if (!upstream) continue;
+      doors.push({ upstream, score: doorRank(upstream, source.score, !source.unmeasured) });
     }
     // A fallback of the user's own comes last: it takes over when every
     // door of the providers stops answering.
     if (personalUpstream && personal?.kind === 'default') {
-      upstreams.push(personalUpstream);
+      doors.push({ upstream: personalUpstream, score: Number.NEGATIVE_INFINITY });
     }
+    doors.sort((a, b) => b.score - a.score);
+    upstreams.push(...doors.map((door) => door.upstream));
     return upstreams;
   }
 
@@ -206,7 +229,7 @@ export async function resolveUpstreams(
   // a restart comes back to the same channel.
   if (options.quality === 'src') {
     const source = await sourceById(options.streamKey, options.slot);
-    if (source) {
+    if (source && (source.candidate.providerId === 'api:ak47live' || automaticQualityAllowed(source.quality))) {
       const upstream = upstreamOf(source);
       if (upstream) upstreams.push(upstream);
     }
@@ -220,7 +243,8 @@ export async function resolveUpstreams(
   // the provider's doors are not touched at all.
   if (await strictMode()) {
     const direct = await resolveDirectSources(options.streamKey);
-    const directUpstreams: ChannelUpstream[] = direct.sources.map((source, index) => ({
+    const directSources = direct.sources.filter((source) => automaticQualityAllowed(source.quality));
+    const directUpstreams: ChannelUpstream[] = directSources.map((source, index) => ({
       serverId: `direct-${index}`,
       manifestUrl: source.manifestUrl,
       referers: source.referers,
@@ -240,8 +264,9 @@ export async function resolveUpstreams(
     return upstreams;
   }
 
-  const preferred =
-    options.preferredServerIds && options.preferredServerIds.length > 0
+  const preferred = !automaticQualityAllowed(options.quality)
+    ? []
+    : options.preferredServerIds && options.preferredServerIds.length > 0
       ? options.preferredServerIds
       : BACKEND_ORDER.map((backend) => `${options.slot}-${options.quality}-${backend}`);
 
@@ -278,13 +303,22 @@ export async function resolveUpstreams(
 export async function refreshUpstream(
   channel: MediaChannel,
   upstream?: ChannelUpstream | null,
+  shouldCommit: () => boolean = () => true,
 ): Promise<ChannelUpstream | null> {
+  if (!shouldCommit()) return null;
   const current = upstream ?? currentUpstream(channel);
   if (!current) return null;
+  if (!qualityAllowed(current)) return null;
 
   // The address of a free channel does not change: there is nothing to
-  // refresh, and asking again would only cost a request.
-  if (current.fixed) return current;
+  // refresh. Returning it as a success would reset the failure count forever
+  // and prevent the channel from trying its other doors.
+  if (current.fixed) return null;
+
+  const commit = (refreshed: ChannelUpstream): ChannelUpstream | null => {
+    if (!shouldCommit()) return null;
+    return commit(refreshed);
+  };
 
   if (current.personal) {
     const personal = await personalSourceFor(channel.streamKey);
@@ -294,21 +328,25 @@ export async function refreshUpstream(
       manifestUrl: personal.url,
       referers: personal.referer ? [personal.referer, ''] : [''],
     };
-    replaceUpstream(channel, current.serverId, refreshed);
-    return refreshed;
+    return commit(refreshed);
   }
+
+  // AK47 is re-resolved by the bounded rescue path, not by StreamFree or by
+  // the native provider API registry. Another known door gets the next try.
+  if (serviceOf(current) === 'ak47live') return null;
 
   // A feed of the broadcaster's own: its address changes, so the app reads
   // the new one instead of giving up on the game.
   if (current.direct) {
     const direct = await resolveDirectSources(channel.streamKey);
+    const directSources = direct.sources.filter((source) => automaticQualityAllowed(source.quality));
     const index = current.serverId.startsWith('direct-')
       ? Number(current.serverId.slice('direct-'.length))
       : Number.NaN;
     const source =
-      direct.sources[index] ??
-      direct.sources.find((entry) => entry.quality === channel.quality) ??
-      direct.sources[0];
+      directSources[index] ??
+      directSources.find((entry) => entry.quality === channel.quality) ??
+      directSources[0];
     if (!source) return null;
     const refreshed: ChannelUpstream = {
       ...current,
@@ -318,8 +356,7 @@ export async function refreshUpstream(
       label: source.title || source.carrierLabel,
       providerLabel: source.carrierLabel,
     };
-    replaceUpstream(channel, current.serverId, refreshed);
-    return refreshed;
+    return commit(refreshed);
   }
 
   // A feed of a provider's API: the address carries a token, and the token
@@ -332,19 +369,23 @@ export async function refreshUpstream(
   if (current.provider) {
     const embedUrl = current.provider.embedUrl ?? '';
     if (embedUrl) {
-      forgetEmbed(embedUrl);
-      await resolverForget(embedUrl);
+      // A page the app's own browser opened is forgotten there; a page the
+      // app reads itself is simply asked again.
+      if (isEmbedPage(embedUrl)) {
+        forgetEmbed(embedUrl);
+        await resolverForget(embedUrl);
+      }
     }
     const manifestUrl = await refreshProviderFeed(
       current.provider.providerId,
       current.provider.eventId,
       current.provider.quality,
       embedUrl || undefined,
+      current.manifestUrl,
     );
     if (!manifestUrl) return null;
     const refreshed: ChannelUpstream = { ...current, manifestUrl };
-    replaceUpstream(channel, current.serverId, refreshed);
-    return refreshed;
+    return commit(refreshed);
   }
 
   const manifestUrl = await resolveManifestUrl(channel.streamKey, current.serverId);
@@ -354,8 +395,7 @@ export async function refreshUpstream(
     manifestUrl,
     referers: referersFor(manifestUrl),
   };
-  replaceUpstream(channel, current.serverId, refreshed);
-  return refreshed;
+  return commit(refreshed);
 }
 
 /**
@@ -372,13 +412,17 @@ export async function refreshUpstream(
  * served from, and the doors of the other services are the way out when the
  * chosen service is done - not before it.
  */
-export function rotateUpstream(channel: MediaChannel): boolean {
+export function rotateUpstream(channel: MediaChannel, force = false): boolean {
   const total = channel.upstreams.length;
   if (total === 0) return false;
+  if (!force && !failoverAllowed(channel)) return false;
 
   // The door that is being read is remembered as dead, even when it is the
   // last one: the app has to know that every door it knew is gone, so it
-  // looks the match up again instead of asking a dead door for ever.
+  // looks the match up again instead of asking a dead door for ever. The
+  // look-up hands out fresh addresses - the same door, minted again - so a
+  // feed that went quiet comes back through the rescue, not by being kept
+  // on a list of doors that answers nothing.
   const current = channel.upstreams[channel.upstreamIndex];
   if (current) channel.rejected.add(current.serverId);
 
@@ -401,12 +445,14 @@ export function rotateUpstream(channel: MediaChannel): boolean {
   for (const index of order) {
     const upstream = channel.upstreams[index];
     if (!upstream) continue;
+    if (!qualityAllowed(upstream)) continue;
     if (channel.rejected.has(upstream.serverId)) continue;
     channel.upstreamIndex = index;
     // Another feed of the same match: the app's own numbering continues
     // after the last segment of the old one, so the player sees a cut.
     newGeneration(channel);
     channel.failovers += 1;
+    channel.lastFailoverAt = Date.now();
     return true;
   }
   return false;
@@ -427,7 +473,11 @@ export function rotateUpstream(channel: MediaChannel): boolean {
  * that is alive right now. The dead doors are forgotten, because the address
  * they had is not the address that just answered.
  */
-export async function rescueMatch(channel: MediaChannel): Promise<ChannelUpstream | null> {
+export async function rescueMatch(
+  channel: MediaChannel,
+  shouldCommit: () => boolean = () => true,
+): Promise<ChannelUpstream | null> {
+  if (!shouldCommit()) return null;
   const now = Date.now();
   if (now - channel.lastRescueAt < RESCUE_INTERVAL_MS) return null;
   channel.lastRescueAt = now;
@@ -441,12 +491,13 @@ export async function rescueMatch(channel: MediaChannel): Promise<ChannelUpstrea
     slot: channel.slot,
     quality: channel.quality,
   });
-  if (upstreams.length === 0) return null;
+  if (!shouldCommit() || upstreams.length === 0) return null;
 
   channel.upstreams.splice(0, channel.upstreams.length, ...upstreams);
   channel.upstreamIndex = 0;
   channel.rejected.clear();
   channel.failovers += 1;
+  channel.lastFailoverAt = Date.now();
   newGeneration(channel);
   return channel.upstreams[0] ?? null;
 }

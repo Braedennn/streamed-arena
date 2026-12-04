@@ -42,8 +42,12 @@ export function HeroArena({
   const SportIcon = sportIcon(featured.category);
   // The board says how many feeds the app found for this match, and whether
   // one of them is sharp enough to call HD.
+  //
+  // A number that is not there yet is not a number of zero: the app is still
+  // looking for the feeds of this match, and the panel says so rather than
+  // claiming the match has none.
   const feedCount = featured.feedCount;
-  const feedLabel = feedCount === undefined ? '—' : feedCount > 0 ? String(feedCount) : '0';
+  const feedLabel = feedCount === undefined ? 'Looking' : feedCount > 0 ? String(feedCount) : '0';
   // One viewer counter per match, shared by all variants — max, not sum.
   const viewers = formatViewers(featured.viewers);
   const kickoff = kickoffParts(featured.date, Date.now());

@@ -13,11 +13,12 @@
 // And sometimes the video is packed into something else.
 //
 // A provider that hands out only its own player serves the match as a WebP:
-// thirteen bytes of picture, and then an "EXIF" chunk that holds the whole
-// transport stream. The content type says "image/webp", the file is a picture
-// as far as any player is concerned, and the browser's own player takes the
-// stream back out of it before it plays. An app that only asks "is this a
-// picture or a video?" throws the match away.
+// older pages put the transport stream in an "EXIF" chunk, while the current
+// one puts thirteen bytes of VP8L header directly before the transport
+// packets. Its external CDN uses the same technique with a tiny PNG followed
+// by a "tsDa" chunk full of transport packets. The content type says "image",
+// and the browser's own player takes the stream back out before it plays. An
+// app that only asks "is this a picture or a video?" throws the match away.
 //
 // So the container is opened here: the transport stream is taken out of it,
 // and what is left is what the player is given.
@@ -88,14 +89,40 @@ function nextChunk(body: Buffer, from: number): number {
   return -1;
 }
 
+/** The transport packets carried by the external CDN's PNG container. */
+function embeddedPngTransportStream(body: Buffer): Buffer | null {
+  if (body.length < 8) return null;
+  if (body.readUInt32BE(0) !== 0x89504e47 || body.readUInt32BE(4) !== 0x0d0a1a0a) return null;
+
+  let offset = 8;
+  for (let guard = 0; guard < 32; guard += 1) {
+    if (offset + 12 > body.length) break;
+    const size = body.readUInt32BE(offset);
+    const at = offset + 8;
+    if (chunkName(body, offset + 4) === 'tsDa') {
+      // A probe deliberately holds only the first few hundred bytes. The
+      // chunk is allowed to extend past that peek; its first two packets are
+      // enough to recognise the stream, and a full read returns it all.
+      const payload = body.subarray(at, Math.min(at + size, body.length));
+      if (transportStreamAt(body, at, payload.length)) return payload;
+    }
+    const next = at + size + 4; // payload plus CRC
+    if (next <= offset || next > body.length) break;
+    offset = next;
+  }
+  return null;
+}
+
 /**
  * The transport stream inside a container, when there is one.
  *
- * Only the containers the app has met are opened: a RIFF file whose type is
- * "WEBP", whose chunks are walked one by one. The chunk that holds a
- * transport stream is the one that is taken out.
+ * Only the containers the app has met are opened: a RIFF/WEBP image or a PNG.
+ * Their chunks are walked one by one, and the chunk that holds a transport
+ * stream is the one that is taken out.
  */
 function embeddedTransportStream(body: Buffer): Buffer | null {
+  const png = embeddedPngTransportStream(body);
+  if (png) return png;
   if (body.length < 12) return null;
   if (body.subarray(0, 4).toString('latin1') !== 'RIFF') return null;
   if (body.subarray(8, 12).toString('latin1') !== 'WEBP') return null;
@@ -110,6 +137,16 @@ function embeddedTransportStream(body: Buffer): Buffer | null {
     if (size <= 0) break;
     const payload = body.subarray(at, Math.min(at + size, body.length));
     if (transportStreamAt(body, at, payload.length)) return payload;
+    // The current VP8L door puts its thirteen-byte image header in front of
+    // an otherwise ordinary transport stream, in the same chunk. Older pages
+    // used a separate EXIF chunk; both layouts carry the same video.
+    const vp8lHeader = 13;
+    if (
+      chunkName(body, offset) === 'VP8L' &&
+      transportStreamAt(body, at + vp8lHeader, payload.length - vp8lHeader)
+    ) {
+      return payload.subarray(vp8lHeader);
+    }
 
     const next = nextChunk(body, at + size);
     if (next < 0) break;

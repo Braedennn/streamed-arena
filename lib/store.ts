@@ -62,7 +62,12 @@ export function readLocal<T>(key: string, fallback: T): T {
  * worth reporting — the setting still works for this session.
  */
 export function writeValue(key: string, value: unknown): void {
-  if (typeof window === 'undefined') return;
+  void writeValueAsync(key, value);
+}
+
+/** The same write, awaited by flows that must not navigate ahead of it. */
+export function writeValueAsync(key: string, value: unknown): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve();
   const text = JSON.stringify(value);
   try {
     window.localStorage.setItem(key, text);
@@ -71,8 +76,8 @@ export function writeValue(key: string, value: unknown): void {
     // session, it just will not be remembered.
   }
   const store = bridge();
-  if (!store) return;
-  void Promise.resolve(store.set(key, text)).catch(() => undefined);
+  if (!store) return Promise.resolve();
+  return Promise.resolve(store.set(key, text)).then(() => undefined).catch(() => undefined);
 }
 
 /**

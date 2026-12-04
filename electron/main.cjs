@@ -6,6 +6,9 @@ const net = require('net');
 
 const updater = require('./updater.cjs');
 const { startResolver } = require('./embed-resolver.cjs');
+const bootHelpers = require('./server-boot.cjs');
+const { registerStore, readStore, writeStore } = require('./arena-store.cjs');
+const { installDesktopPlayer } = require('./desktop-player.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const SERVER_SCRIPT = path.join(ROOT, '.next-standalone', 'standalone', 'server.js');
@@ -36,6 +39,34 @@ let serverProcess = null;
 let uboExtensionId = null;
 let appOrigin = null;
 
+/**
+ * The session the app's own window is served from.
+ *
+ * The extensions that armor the app are loaded on the default session, where
+ * the pages of the providers are opened - the ad shield belongs to their
+ * world, not to this one. The app's own window is a different story: it
+ * serves the app's own scripts from a port of its own, and a filter that
+ * reads an address as somebody's advertisement blocks the script it names -
+ * a chunk that never runs is a window that never comes to life, and the app
+ * is the one thing the shield must never take down.
+ *
+ * Nothing of the app's own state lives in a session cookie or in this
+ * session's localStorage: the favorites and the settings are written by the
+ * app's own server (the port changes with every launch, so a renderer's
+ * storage was never where they were), and the pages of the window only ever
+ * ask this app.
+ */
+let UI_SESSION = null;
+
+/**
+ * The session the app's own window is served from - created when the app is
+ * ready, because a partition is a door of a ready app.
+ */
+function uiSession() {
+  if (!UI_SESSION) UI_SESSION = session.fromPartition('persist:arena-ui');
+  return UI_SESSION;
+}
+
 const debugPort = process.env.ELECTRON_DEBUG_PORT;
 if (debugPort) app.commandLine.appendSwitch('remote-debugging-port', debugPort);
 
@@ -49,88 +80,6 @@ process.on('unhandledRejection', (reason) => {
   boot(`unhandled rejection: ${reason && reason.stack ? reason.stack : String(reason)}`);
 });
 
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.unref();
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-function waitForServer(url, timeoutMs = 30000) {
-  const started = Date.now();
-  return new Promise((resolve, reject) => {
-    const attempt = async () => {
-      try {
-        const response = await fetch(url, { signal: AbortSignal.timeout(1500) });
-        if (response.ok || response.status === 404) return resolve();
-      } catch {
-        // not up yet
-      }
-      if (Date.now() - started > timeoutMs) return reject(new Error('Server did not start in time'));
-      setTimeout(attempt, 250);
-    };
-    attempt();
-  });
-}
-
-function startServer(resolverPort) {
-  return freePort().then((port) => {
-    const child = spawn(
-      process.execPath,
-      [SERVER_SCRIPT],
-      {
-        cwd: path.dirname(SERVER_SCRIPT),
-        env: {
-          ...process.env,
-          ELECTRON_RUN_AS_NODE: '1',
-          NODE_ENV: 'production',
-          PORT: String(port),
-          HOSTNAME: '127.0.0.1',
-          // The resolver runs in this process - it needs a browser, and this
-          // process is the one that has one. The server is told where to find
-          // it; without it the providers that publish only their own player
-          // are offered as they are, in their own frame.
-          ...(resolverPort ? { ARENA_RESOLVER_PORT: String(resolverPort) } : {}),
-          // The sources the user brought themselves live in the app's own data
-          // directory, next to the settings store. The server writes and reads
-          // them there - the install directory belongs to the installer.
-          ARENA_PERSONAL_SOURCES_FILE: path.join(app.getPath('userData'), 'personal-sources.json'),
-        },
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-      },
-    );
-    // The server's own log is a diagnostic, never a reason for the app to
-    // die. A packaged Windows app has no console attached, and writing to
-    // stdout there can fail - an exception thrown inside this listener would
-    // take the whole window down with it.
-    const forward = (stream) => (chunk) => {
-      try {
-        stream.write(chunk);
-      } catch {
-        // No console, no problem: the log is dropped.
-      }
-    };
-    child.stdout.on('data', forward(process.stdout));
-    child.stderr.on('data', forward(process.stderr));
-    // The pid is written down: an app that is killed leaves its server
-    // running, and the next launch stops it (see stopLeftoverServer).
-    rememberServer(child.pid, port);
-    // An async spawn failure ('error' event) must never escape as an
-    // uncaught exception — waitForServer's timeout already covers the UX.
-    child.once('error', (error) => {
-      boot(`server: spawn error ${error.code ?? ''} ${error.message}`);
-      console.error('[arena] embedded server failed to start:', error.message);
-    });
-    return { child, port };
-  });
-}
-
 /**
  * The file that says which server is running.
  *
@@ -140,85 +89,12 @@ function startServer(resolverPort) {
  * the server is written down, so the next launch can stop what the last one
  * left behind.
  */
-function serverPidFile() {
-  try {
-    return path.join(app.getPath('userData'), 'server.pid');
-  } catch {
-    return null;
-  }
-}
-
-/** Stops a server that an earlier launch left running. */
-async function stopLeftoverServer() {
-  const file = serverPidFile();
-  if (!file) return;
-  let pid = 0;
-  let port = 0;
-  try {
-    const parts = fs.readFileSync(file, 'utf8').trim().split(/\s+/);
-    pid = Number.parseInt(parts[0] ?? '', 10);
-    port = Number.parseInt(parts[1] ?? '', 10);
-  } catch {
-    return;
-  }
-  if (!Number.isInteger(pid) || pid <= 0) return;
-  // The server has to answer on the port that was written down: a pid alone
-  // is not enough, because the number may have been given to something else
-  // in the meantime.
-  if (!Number.isInteger(port) || port <= 0 || !(await answers(port))) {
-    forgetServer();
-    return;
-  }
-  try {
-    process.kill(pid, 'SIGTERM');
-    boot(`leftover server stopped: pid ${pid} on port ${port}`);
-  } catch {
-    // It is already gone - nothing to stop.
-  }
-  forgetServer();
-}
-
-/** True when something of this app answers on the port. */
-function answers(port) {
-  return new Promise((resolve) => {
-    const request = require('node:http').request(
-      { host: '127.0.0.1', port, path: '/', timeout: 1500 },
-      (response) => {
-        response.resume();
-        resolve(true);
-      },
-    );
-    request.on('error', () => resolve(false));
-    request.on('timeout', () => {
-      request.destroy();
-      resolve(false);
-    });
-    request.end();
-  });
-}
-
-function rememberServer(pid, port) {
-  const file = serverPidFile();
-  if (!file || !pid) return;
-  try {
-    fs.writeFileSync(file, `${pid} ${port}`);
-  } catch {
-    // The pid is a convenience, not a requirement.
-  }
-}
-
-function forgetServer() {
-  const file = serverPidFile();
-  if (!file) return;
-  try {
-    fs.rmSync(file, { force: true });
-  } catch {
-    // Nothing to do.
-  }
-}
-
 function stopServer() {
-  forgetServer();
+  try {
+    bootHelpers.forgetServer({ userData: app.getPath('userData') });
+  } catch {
+    // The app may already be tearing down its paths.
+  }
   if (!serverProcess) return;
   try {
     serverProcess.kill();
@@ -228,7 +104,8 @@ function stopServer() {
   serverProcess = null;
 }
 
-function sendWindowState() {
+/** The frameless window controls need the native maximize state. */
+async function sendWindowState() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   mainWindow.webContents.send('arena-window-state', { maximized: mainWindow.isMaximized() });
 }
@@ -248,63 +125,6 @@ ipcMain.on('arena-window', (event, action) => {
       win.close();
       break;
   }
-});
-
-/**
- * The app's own little store for the things the user chose.
- *
- * The window is served from http://127.0.0.1:<port>/, and the port is a free
- * one picked at launch — so every launch is a *new origin*, and the browser's
- * localStorage goes with the old one. A starred team would be gone the next
- * morning. This store lives in the app's own data directory instead: the
- * same file for every launch, whatever the port is.
- *
- * It is a plain JSON file: a handful of keys, written whole. The write goes
- * to a temporary file first, so a crash halfway through cannot leave a
- * half-written file behind.
- */
-function storePath() {
-  return path.join(app.getPath('userData'), 'arena-store.json');
-}
-
-function readStore() {
-  try {
-    const raw = fs.readFileSync(storePath(), 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return parsed;
-  } catch {
-    // No file yet, or it cannot be read - an empty store is a fine start.
-    return {};
-  }
-}
-
-function writeStore(store) {
-  const target = storePath();
-  const temporary = `${target}.tmp`;
-  try {
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(temporary, JSON.stringify(store, null, 2), 'utf8');
-    fs.renameSync(temporary, target);
-  } catch (error) {
-    // A store that cannot be written is not worth crashing over: the app
-    // keeps working, the setting is just not remembered.
-    console.warn('[arena] the settings store could not be written:', error.message);
-  }
-}
-
-ipcMain.handle('arena-store-get', (_event, key) => {
-  if (typeof key !== 'string' || !key) return null;
-  const value = readStore()[key];
-  return value === undefined ? null : value;
-});
-
-ipcMain.handle('arena-store-set', (_event, key, value) => {
-  if (typeof key !== 'string' || !key) return false;
-  const store = readStore();
-  store[key] = value;
-  writeStore(store);
-  return true;
 });
 
 // Instantly-themed launch placeholder: the embedded Next server takes a few
@@ -366,6 +186,167 @@ function revealMainWindow(reason) {
   closeSplash();
 }
 
+/** Desktop has no TV setup gate; keep any existing sport and team choices. */
+function prepareDesktopPreferences(userData) {
+  const key = 'streamed-arena.tv.preferences';
+  const store = readStore(userData);
+  let preferences = {};
+  try {
+    const stored = store[key];
+    const parsed = typeof stored === 'string' ? JSON.parse(stored) : stored;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) preferences = parsed;
+  } catch {
+    // A malformed old preference is replaced with the show-everything default.
+  }
+  if (preferences.asked === true) return;
+  store[key] = JSON.stringify({
+    sports: Array.isArray(preferences.sports) ? preferences.sports : [],
+    teams: Array.isArray(preferences.teams) ? preferences.teams : [],
+    asked: true,
+  });
+  writeStore(userData, store);
+}
+
+/** Ordinary mouse and keyboard behavior for the TV interface on desktop. */
+function attachDesktopTvUi(window) {
+  window.webContents.on('dom-ready', () => {
+    if (window.isDestroyed()) return;
+    let pathname;
+    try {
+      pathname = new URL(window.webContents.getURL()).pathname;
+    } catch {
+      return;
+    }
+    if (!/^\/tv(?:\/|$)/.test(pathname)) return;
+
+    // TV hides its rail scrollbars because the remote moves them. A desktop
+    // wheel should move the rail under the pointer, then fall through to the
+    // page when that rail reaches either end. This belongs to the desktop
+    // shell only; the Android and television interfaces stay unchanged.
+    void window.webContents.insertCSS(`
+      body { padding-top: 36px !important; }
+      [data-tv-nav] { top: 36px !important; }
+      #arena-desktop-titlebar {
+        position: fixed;
+        inset: 0 0 auto 0;
+        z-index: 100;
+        display: flex;
+        align-items: center;
+        height: 36px;
+        padding: 0 150px 0 16px;
+        border-bottom: 1px solid rgba(255,255,255,.055);
+        background: #08090c;
+        color: rgba(255,255,255,.42);
+        font: 600 9px/1 Inter, sans-serif;
+        letter-spacing: .19em;
+        user-select: none;
+        -webkit-app-region: drag;
+      }
+      body.arena-desktop-watch { padding-top: 0 !important; }
+      body.arena-desktop-watch #arena-desktop-titlebar {
+        border-bottom-color: transparent;
+        background: transparent;
+        color: transparent;
+      }
+      [data-tv-focus], [data-tv-nav] a[data-tv-focus] {
+        animation: none !important;
+        transform: none !important;
+      }
+      [data-tv-main] .overflow-x-auto {
+        scrollbar-width: thin !important;
+        scrollbar-color: rgba(255,255,255,.24) transparent !important;
+      }
+      [data-tv-main] .overflow-x-auto::-webkit-scrollbar {
+        display: block !important;
+        height: 6px !important;
+      }
+      [data-tv-main] .overflow-x-auto::-webkit-scrollbar-track { background: transparent; }
+      [data-tv-main] .overflow-x-auto::-webkit-scrollbar-thumb {
+        background: rgba(255,255,255,.24);
+        border: 0;
+        border-radius: 999px;
+      }
+    `).catch(() => {});
+    void window.webContents.executeJavaScript(`(() => {
+      if (window.__arenaDesktopTvUi) return;
+      window.__arenaDesktopTvUi = true;
+
+      if (!document.getElementById('arena-desktop-titlebar')) {
+        const titlebar = document.createElement('div');
+        titlebar.id = 'arena-desktop-titlebar';
+        titlebar.textContent = 'STREAMED ARENA';
+        document.body.prepend(titlebar);
+      }
+      const syncTitlebar = () => {
+        document.body.classList.toggle('arena-desktop-watch', location.pathname.startsWith('/tv/watch'));
+      };
+      syncTitlebar();
+
+      // SpatialNav is a television remote controller, not a desktop router.
+      // Remove its focus targets so it cannot move focus, restore a previous
+      // control, or activate a different link than the pointer selected.
+      const remoteAttributes = ['data-tv-focus', 'data-tv-lit', 'data-tv-back'];
+      const remoteSelector = remoteAttributes.map((name) => '[' + name + ']').join(',');
+      const stripElement = (element) => {
+        for (const name of remoteAttributes) {
+          if (element.hasAttribute(name)) element.removeAttribute(name);
+        }
+      };
+      const stripTree = (root) => {
+        if (root instanceof Element) {
+          stripElement(root);
+          for (const element of root.querySelectorAll(remoteSelector)) stripElement(element);
+        } else if (root instanceof Document) {
+          for (const element of root.querySelectorAll(remoteSelector)) stripElement(element);
+        }
+      };
+      stripTree(document);
+      const remoteObserver = new MutationObserver((records) => {
+        syncTitlebar();
+        for (const record of records) {
+          if (record.type === 'attributes') {
+            if (record.target instanceof Element) stripElement(record.target);
+          } else {
+            for (const node of record.addedNodes) stripTree(node);
+          }
+        }
+      });
+      remoteObserver.observe(document.documentElement, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: remoteAttributes,
+      });
+
+      // Back and arrow handling lives outside SpatialNav's focus-target scan.
+      // Stop those keys before its bubble listener while retaining their
+      // native desktop defaults (text editing, scrolling, and fullscreen).
+      window.addEventListener('keydown', (event) => {
+        const arrows = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
+        if (arrows.includes(event.key) && event.target instanceof HTMLVideoElement) return;
+        if ([...arrows, 'Escape', 'Backspace', 'GoBack', 'BrowserBack', 'XF86Back'].includes(event.key)) {
+          event.stopImmediatePropagation();
+        }
+      }, true);
+
+      document.addEventListener('wheel', (event) => {
+        if (event.ctrlKey || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+        if (!(event.target instanceof Element)) return;
+        const rail = event.target.closest('[data-tv-main] .overflow-x-auto');
+        if (!(rail instanceof HTMLElement) || rail.scrollWidth <= rail.clientWidth) return;
+        const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rail.clientWidth : 1;
+        const delta = event.deltaY * unit;
+        const maximum = rail.scrollWidth - rail.clientWidth;
+        const next = Math.max(0, Math.min(maximum, rail.scrollLeft + delta));
+        if (next === rail.scrollLeft) return;
+        event.preventDefault();
+        rail.scrollLeft = next;
+      }, { passive: false });
+    })()`).catch(() => {});
+    void window.webContents.executeJavaScript(`(${installDesktopPlayer.toString()})()`).catch(() => {});
+  });
+}
+
 function createWindow(url) {
   appOrigin = new URL(url).origin;
   mainWindow = new BrowserWindow({
@@ -374,10 +355,14 @@ function createWindow(url) {
     minWidth: 720,
     minHeight: 560,
     backgroundColor: '#070405',
-    // Hide the native title bar entirely — no floating window-control overlay
-    // covering the UI; the renderer's header provides its own themed controls
-    // (see electron/preload.cjs + the header's window buttons).
+    // Keep the familiar Windows controls, but paint their title-bar area as
+    // part of the app instead of using the bright system title bar.
     titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      color: '#08090c',
+      symbolColor: '#d7d7db',
+      height: 36,
+    },
     autoHideMenuBar: true,
     title: 'Streamed Arena',
     show: false,
@@ -386,10 +371,22 @@ function createWindow(url) {
       nodeIntegration: false,
       sandbox: true,
       preload: PRELOAD_PATH,
+      // The app's own window is served from a session of its own, without
+      // the extensions that armor the pages of the providers: a filter that
+      // reads the app's own scripts as somebody's advertisement is a filter
+      // that takes the app's own window down.
+      session: uiSession(),
+      // The watching page says "still here" every few seconds and the player
+      // keeps its fetch timers running. A window that is minimized or behind
+      // another one gets its timers throttled to a crawl - the heartbeats
+      // stop, the server decides nobody is watching and the feed goes quiet.
+      // This window is the app itself: its timers are never throttled.
+      backgroundThrottling: false,
     },
   });
 
   boot('main: window created');
+  attachDesktopTvUi(mainWindow);
   mainWindow.once('ready-to-show', () => revealMainWindow('ready-to-show'));
   mainWindow.loadURL(url).then(
     () => boot('main: loadURL resolved'),
@@ -515,12 +512,15 @@ if (!gotLock) {
     }
   });
 
+  prepareDesktopPreferences(app.getPath('userData'));
+  registerStore(ipcMain, { userData: app.getPath('userData') });
+
   app.whenReady().then(async () => {
     boot('boot: whenReady');
     // A server that an earlier launch left behind is stopped before this one
     // starts: it would hold the files of this installation, and the next
     // update could not write them.
-    await stopLeftoverServer();
+    await bootHelpers.stopLeftoverServer({ userData: app.getPath('userData') });
     splashWindow = createSplash();
     buildMenu();
     updater.onStateChange(buildMenu);
@@ -577,11 +577,15 @@ if (!gotLock) {
     }
 
     try {
-      const { child, port } = await startServer(resolverPort);
+      const { child, port } = await bootHelpers.startServer(resolverPort, {
+        serverScript: SERVER_SCRIPT,
+        userData: app.getPath('userData'),
+      });
+      bootHelpers.rememberServer(child.pid, port, { userData: app.getPath('userData') });
       serverProcess = child;
-      await waitForServer(`http://127.0.0.1:${port}/`);
+      await bootHelpers.waitForServer(`http://127.0.0.1:${port}/tv`);
       boot(`boot: server up on port ${port}`);
-      createWindow(`http://127.0.0.1:${port}/`);
+      createWindow(`http://127.0.0.1:${port}/tv`);
     } catch (error) {
       closeSplash();
       dialog.showErrorBox('Streamed Arena', `Failed to start the embedded server:\n\n${error.message}`);

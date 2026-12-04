@@ -87,18 +87,14 @@ export async function DELETE(request: Request) {
     return Response.json({ error: 'key is required' }, { status: 400 });
   }
 
-  // A watching page that is gone: when the last one leaves, the feed of
-  // that match is not pulled any more. Another tab that is still watching
-  // the same match keeps it running.
+  // A watching page that is gone: the registry forgets it. The fetch loop
+  // notices the empty registry on its own and stops within its idle grace -
+  // not on the spot, because a page that is leaving and a player that is
+  // still asking for its last segments are two things that happen at once,
+  // and stopping the feed between them is what tears a running game down.
   if (session) {
     removeWatcher(key, session);
-    const watching = watcherCount(key);
-    if (watching > 0) {
-      return Response.json({ key, stopped: 0, watching });
-    }
-    const channels = channelsForStream(key);
-    for (const channel of channels) stopIngest(channel.id);
-    return Response.json({ key, stopped: channels.length, watching });
+    return Response.json({ key, stopped: 0, watching: watcherCount(key) });
   }
 
   // Only channels nobody is asking for any more are stopped. A page that

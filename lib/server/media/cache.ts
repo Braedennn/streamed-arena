@@ -65,18 +65,56 @@ async function ensureDir(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true });
 }
 
+const WRITES_KEY = '__arena_media_segment_writes__';
+
+function activeWrites(): Map<string, Promise<void>> {
+  const store = globalThis as unknown as Record<string, unknown>;
+  let writes = store[WRITES_KEY] as Map<string, Promise<void>> | undefined;
+  if (!(writes instanceof Map)) {
+    writes = new Map<string, Promise<void>>();
+    store[WRITES_KEY] = writes;
+  }
+  return writes;
+}
+
 /** Writes a segment. The write is atomic: a half-written file is never served. */
 export async function writeSegment(
   channelId: string,
   name: string,
   data: Buffer,
+  shouldWrite: () => boolean = () => true,
 ): Promise<void> {
-  const dir = channelDir(channelId);
-  await ensureDir(dir);
   const target = segmentPath(channelId, name);
-  const partial = `${target}.part`;
-  await writeFile(partial, data);
-  await rename(partial, target);
+  const writes = activeWrites();
+  const previous = writes.get(target) ?? Promise.resolve();
+  let release: () => void = () => undefined;
+  const turn = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.catch(() => undefined).then(() => turn);
+  writes.set(target, tail);
+  await previous.catch(() => undefined);
+
+  // A replacement may wait for an old write, but an old writer may never
+  // rename over or clean up the replacement's file. The queue gives each
+  // incarnation sole ownership of this target until its final guard finishes.
+  const partial = `${target}.${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.part`;
+  let renamed = false;
+  try {
+    if (!shouldWrite()) throw new Error('segment write was cancelled');
+    await ensureDir(channelDir(channelId));
+    await writeFile(partial, data);
+    if (!shouldWrite()) throw new Error('segment write was cancelled');
+    await rename(partial, target);
+    renamed = true;
+    if (!shouldWrite()) throw new Error('segment write was cancelled');
+  } catch (error) {
+    await rm(renamed ? target : partial, { force: true }).catch(() => undefined);
+    throw error;
+  } finally {
+    release();
+    if (writes.get(target) === tail) writes.delete(target);
+  }
 }
 
 /** Reads a segment, or null when it is not cached. */
@@ -91,15 +129,18 @@ export async function readSegment(channelId: string, name: string): Promise<Buff
 /** Drops every segment of a channel that is no longer wanted. */
 export async function pruneChannel(
   channelId: string,
-  keep: readonly string[],
+  keep: readonly string[] | (() => readonly string[]),
 ): Promise<void> {
-  const wanted = new Set(keep.map((name) => safeComponent(name)));
   try {
     const { readdir } = await import('node:fs/promises');
     const entries = await readdir(channelDir(channelId));
+    // Downloads finish while the directory is being read. Ask for the current
+    // identities only now, and never remove a partial write underneath rename.
+    const retained = typeof keep === 'function' ? keep() : keep;
+    const wanted = new Set(retained.map((name) => safeComponent(name)));
     await Promise.all(
       entries
-        .filter((entry) => !wanted.has(entry))
+        .filter((entry) => !entry.endsWith('.part') && !wanted.has(entry))
         .map((entry) => rm(path.join(channelDir(channelId), entry), { force: true })),
     );
   } catch {

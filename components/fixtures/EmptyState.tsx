@@ -9,13 +9,15 @@ import type { Fixture, Sport } from '@/lib/types';
 
 interface EmptyStateProps {
   upcoming: readonly Fixture[];
+  /** The match the hero already shows - it is not listed here a second time. */
+  featuredId?: string | null;
   sports: readonly Sport[];
   onRefresh: () => void;
   onBrowse: () => void;
 }
 
-export function EmptyState({ upcoming, sports, onRefresh, onBrowse }: EmptyStateProps) {
-  const next = upcoming.slice(0, 4);
+export function EmptyState({ upcoming, featuredId, sports, onRefresh, onBrowse }: EmptyStateProps) {
+  const next = upcoming.filter((fixture) => fixture.id !== featuredId).slice(0, 4);
 
   return (
     <div

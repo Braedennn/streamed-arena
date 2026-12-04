@@ -30,6 +30,10 @@ export interface SourceCandidate {
   readonly identity?: string;
   /** The referers to try, best first. */
   readonly referers: readonly string[];
+  /** Additional sanitized headers required by this feed's playlists and media. */
+  readonly requestHeaders?: Readonly<Record<string, string>>;
+  /** Validate every provider-supplied request and redirect as public HTTPS. */
+  readonly guardExternal?: boolean;
   /** The quality the feed claims ("1080p"); empty when it says nothing. */
   readonly quality: string;
   /** The network the feed belongs to ("ESPN"); empty when it names none. */

@@ -120,6 +120,7 @@ export default function Page() {
         isLoading={isLoading}
         isFetching={fixtures.isFetching}
         isError={fixtures.isError}
+        featuredId={fixtures.featured?.id ?? null}
         onRefresh={fixtures.refetch}
         onWatch={watch}
       />

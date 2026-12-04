@@ -28,11 +28,14 @@ import {
 } from '@/lib/server/streamfree';
 import {
   channelsForStream,
+  doorRank,
   ensureChannel,
+  hasPlayed,
   isSourceChannel,
   MATCH_SLOT,
   preferBest,
   preferService,
+  serviceOf,
   servicesOf,
   sourceChannelId,
   touchChannel,
@@ -42,8 +45,10 @@ import {
 import { personalSourceFor, type PersonalSource } from '@/lib/server/media/sources';
 import { strictMode } from '@/lib/server/mode';
 import { resolveDirectSources } from '@/lib/server/direct/resolve';
+import { automaticQualityAllowed } from '@/lib/server/media/quality';
 import { resolveMatchSources, type SourceResolution } from '@/lib/server/sources/resolve';
-import { isHdQuality, noteFeedCount } from '@/lib/server/sources/counts';
+import { noteFeedCount } from '@/lib/server/sources/counts';
+import { verifiedOf } from '@/lib/server/sources/verified';
 import { upstreamOf } from '@/lib/server/media/upstream';
 import { AUTO, choiceFor, setChoice } from '@/lib/server/media/choice';
 import type { ServerCandidate } from '@/lib/types';
@@ -135,9 +140,11 @@ export interface PersonalPool {
    * The app reads the best one by itself. These are the others the user can
    * pick instead - "this one, please" - and the app keeps them behind it.
    */
-  readonly services: readonly { id: string; label: string; doors: number }[];
+  readonly services: readonly { id: string; label: string; doors: number; hdAvailable?: boolean }[];
   /** The service the user picked for this match, or "auto". */
   readonly choice: string;
+  /** Bounded startup outcome when no playable feed was found. */
+  readonly detail?: string;
 }
 
 /**
@@ -183,15 +190,23 @@ function matchChannel(
   // Every way to the media, the best measured one first. The doors of the
   // provider's own pages and the feeds every provider publishes are one
   // list: they are all doors to the same game.
+  //
+  // A STRMfree door that measured alive comes first; its CDN, origin and
+  // mirror are ordered by their measurements. Direct scrapers stay behind it
+  // as failover, so an unhealthy primary never ends the match (see doorRank).
   const doors: { upstream: ChannelUpstream; score: number }[] = [];
 
   for (const server of pool.servers) {
-    doors.push({ upstream: upstreamOfServer(server), score: server.score });
+    if (!automaticQualityAllowed(server.quality)) continue;
+    const upstream = upstreamOfServer(server);
+    doors.push({ upstream, score: doorRank(upstream, server.score, server.alive) });
   }
   for (const source of resolution.sources) {
+    const fallback = source.candidate.providerId === 'api:ak47live';
+    if (!fallback && !automaticQualityAllowed(source.quality)) continue;
     const upstream = upstreamOf(source);
     if (!upstream) continue;
-    doors.push({ upstream, score: source.score });
+    doors.push({ upstream, score: doorRank(upstream, source.score, !source.unmeasured) });
   }
   // A fallback of the user's own comes last: it takes over when every door
   // of the providers stops answering.
@@ -210,7 +225,14 @@ function matchChannel(
     });
   }
 
-  if (doors.length === 0) return null;
+  if (doors.length === 0) {
+    // A temporary resolver outage must not hide a channel that is already
+    // hosting this match. Its cached media and known doors are still usable.
+    const existing = channelsForStream(streamKey).find((entry) => entry.slot === MATCH_SLOT);
+    if (!existing) return null;
+    touchChannel(existing.id);
+    return rowFor(existing, undefined, undefined, localHost);
+  }
   doors.sort((a, b) => b.score - a.score);
 
   const best = doors[0];
@@ -229,7 +251,14 @@ function matchChannel(
   // used when the chosen one stops answering. The app's own choice is the
   // best door of any service - and that one is already the door being read.
   const choice = choiceFor(streamKey);
-  if (choice !== AUTO) preferService(channel, choice);
+  if (choice !== AUTO) {
+    preferService(channel, choice);
+  } else if (!hasPlayed(channel) && serviceOf(best.upstream) === 'strmfree' && !channel.rejected.has(best.upstream.serverId)) {
+    // A primary board that answered after the grace period still takes over
+    // from the temporary scraper feed. A door rejected by failover is not
+    // immediately resurrected merely because the pool was polled again.
+    preferBest(channel);
+  }
   // What the probe measured is the truth until the server has fetched
   // something of its own.
   const measured = resolution.sources[0];
@@ -289,9 +318,10 @@ export async function resolvePersonalPool(
   // so - it does not fall back to a mirror behind the user's back.
   if (await strictMode()) {
     const direct = await resolveDirectSources(streamKey);
+    const directSources = direct.sources.filter((source) => automaticQualityAllowed(source.quality));
     const rows: ServerCandidate[] = [];
 
-    const upstreams: ChannelUpstream[] = direct.sources.map((source, index) => ({
+    const upstreams: ChannelUpstream[] = directSources.map((source, index) => ({
       serverId: `direct-${index}`,
       manifestUrl: source.manifestUrl,
       referers: source.referers,
@@ -318,12 +348,12 @@ export async function resolvePersonalPool(
       const channel = ensureChannel({
         streamKey,
         slot: MATCH_SLOT,
-        quality: direct.sources[0]?.quality ?? '',
+        quality: directSources[0]?.quality ?? '',
         id: sourceChannelId(streamKey, MATCH_SLOT),
-        sourceLabel: direct.sources[0]?.carrierLabel ?? '',
+        sourceLabel: directSources[0]?.carrierLabel ?? '',
         upstreams,
       });
-      const measured = direct.sources[0];
+      const measured = directSources[0];
       if (measured && !Number.isFinite(channel.measuredAgeSeconds)) {
         channel.measuredAgeSeconds = measured.edgeAgeSeconds;
       }
@@ -382,6 +412,9 @@ export async function resolvePersonalPool(
   // The provider's own pages are only asked for when the provider's board
   // knows this key: a key of another service has no pages there, and asking
   // for them is a request that can only fail.
+  //
+  // STRMfree remains available in the TV's scraper-preferred mode: it is the
+  // primary measured service, with the mirror and direct carriers behind it.
   const [pool, resolution] = await Promise.all([
     isProviderMatch(streamKey).then((known) =>
       known ? resolveServers(streamKey) : Promise.resolve<ResolvedPool | null>(null),
@@ -393,15 +426,15 @@ export async function resolvePersonalPool(
   // the board shows it: the card of a match the user has opened carries the
   // number of feeds that really played.
   //
-  // A measurement that found nothing is not written over what the providers
-  // publish: the providers still publish those feeds - the app could not
-  // play them from this machine - and the board should not tell the user
-  // that the match has none.
-  noteFeedCount(
-    streamKey,
-    resolution.sources.length,
-    resolution.sources.some((source) => isHdQuality(source.quality)),
-  );
+  // A measurement that found nothing is not written over what is known: the
+  // app could not play those feeds from this machine, and the board should
+  // not tell the user that the match has none - it says "looking" until the
+  // app has something to show.
+  //
+  // The feeds that have not answered yet are not counted here: they are doors
+  // the app keeps and reads, not feeds that played.
+  const verified = verifiedOf(pool?.servers ?? [], resolution.sources);
+  noteFeedCount(streamKey, verified.count, verified.hd);
 
   const row = matchChannel(
     streamKey,
@@ -421,6 +454,7 @@ export async function resolvePersonalPool(
     state,
     services: servicesFor(channel),
     choice: choiceFor(streamKey),
+    detail: resolution.detail,
   };
 }
 
@@ -428,17 +462,11 @@ export async function resolvePersonalPool(
  * The services the user can pick for this match.
  *
  * The doors that are open right now are the ones that are listed - a service
- * with no door is not a choice, it is a dead end.
- *
- * One exception: the provider the app has always read is always offered. It
- * is the app's own scraper, it is asked for every match, and it is the way
- * out when every other service is down - so the user can always say "that
- * one instead", even before it has answered.
+ * with no door is not a choice, it is a dead end. STRMfree leads the list;
+ * the scrapers and direct carriers remain available behind it.
  */
-function servicesFor(channel: MediaChannel | undefined): { id: string; label: string; doors: number }[] {
-  const services = channel ? servicesOf(channel) : [];
-  if (services.some((service) => service.id === 'strmfree')) return services;
-  return [...services, { id: 'strmfree', label: 'STR', doors: 0 }];
+function servicesFor(channel: MediaChannel | undefined): { id: string; label: string; doors: number; hdAvailable?: boolean }[] {
+  return channel ? servicesOf(channel) : [];
 }
 
 /**

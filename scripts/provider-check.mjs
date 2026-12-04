@@ -115,7 +115,25 @@ for (const candidate of [...live, ...others]) {
         cache: 'no-store',
       })
     ).json();
-    if ((pool.servers ?? []).length === 0) continue;
+    const servers = pool.servers ?? [];
+    if (servers.length === 0) continue;
+    // A match with doors is not enough: the doors are the ways in, and the
+    // feed behind them may be down right now. The check watches a page that
+    // really plays, so the playlist is asked for - and the match that has
+    // media in it is the one that is watched.
+    const hosted = servers.find((server) => String(server.proxyUrl ?? '').startsWith('/api/media/manifest'));
+    if (!hosted) continue;
+    let playing = false;
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const manifest = await fetch(`${origin}${hosted.proxyUrl}`, { cache: 'no-store' });
+      const body = await manifest.text();
+      if (manifest.ok && body.includes('/api/media/segment')) {
+        playing = true;
+        break;
+      }
+      await sleep(1000);
+    }
+    if (!playing) continue;
     key = String(candidate.stream_key);
     provider = !key.startsWith('espn_');
     break;

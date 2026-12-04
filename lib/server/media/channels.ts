@@ -22,6 +22,10 @@ export interface ChannelUpstream {
   readonly manifestUrl: string;
   /** The referers to try, best first. */
   readonly referers: readonly string[];
+  /** Additional sanitized headers required by this feed's playlists and media. */
+  readonly requestHeaders?: Readonly<Record<string, string>>;
+  /** Validate every provider-supplied request and redirect as public HTTPS. */
+  readonly guardExternal?: boolean;
   /** A user-configured source, when the app is not reading a third party. */
   readonly personal: boolean;
   /**
@@ -137,6 +141,8 @@ export interface MediaChannel {
   publishFloor: number;
   /** When the floor was set - used to recover from a gap in the upstream. */
   floorSetAt: number;
+  /** When an established window first became separated from a later run. */
+  publishGapAt: number;
   /**
    * The sequence numbers the app publishes under, by segment name.
    *
@@ -151,6 +157,8 @@ export interface MediaChannel {
   nextPublishSequence: number;
   /** How many times a drifted feed has been re-resolved to the live edge. */
   driftRefreshes: number;
+  /** When the current bounded cold-start ingest attempt began. */
+  createdAt: number;
   /** When a client last asked this channel for something. */
   lastRequestAt: number;
   bytesServed: number;
@@ -229,6 +237,8 @@ export interface MediaChannel {
   lastRescueAt: number;
   /** How many times the channel moved to another feed. */
   failovers: number;
+  /** When the channel last moved; prevents overlapping recovery loops. */
+  lastFailoverAt: number;
 }
 
 const REGISTRY_KEY = '__arena_personal_servers__';
@@ -372,9 +382,11 @@ export function ensureChannel(options: {
     failures: 0,
     publishFloor: -1,
     floorSetAt: 0,
+    publishGapAt: 0,
     publishedAs: new Map(),
     nextPublishSequence: 0,
     driftRefreshes: 0,
+    createdAt: Date.now(),
     lastRequestAt: Date.now(),
     bytesServed: 0,
     announced: new Map(),
@@ -391,6 +403,7 @@ export function ensureChannel(options: {
     readingSince: 0,
     lastRescueAt: 0,
     failovers: 0,
+    lastFailoverAt: 0,
   };
   registry().set(id, channel);
   return channel;
@@ -421,10 +434,27 @@ function mergeUpstreams(channel: MediaChannel, upstreams: readonly ChannelUpstre
   for (const next of upstreams) {
     const before = known.get(next.serverId);
     if (before && before.manifestUrl !== next.manifestUrl) {
+      const activeAndFresh =
+        current?.serverId === next.serverId &&
+        channel.lastSegmentAt > 0 &&
+        Date.now() - channel.lastSegmentAt < 45_000;
+      if (activeAndFresh) {
+        // Pool refreshes mint new scraper URLs constantly. They are not a
+        // failure signal. Keep the address that is producing media; the
+        // ingest path opens a fresh one only after this address really fails.
+        merged.push(before);
+        continue;
+      }
+
       // A new address is a door that is alive again - the old one is not
-      // tried any more, but the new one is.
-      channel.rejected.delete(next.serverId);
-      if (current && current.serverId === next.serverId) moved = true;
+      // tried any more, but the new one is. STRMfree rotates the signatures
+      // in its query on every lookup; that is still the same media at the
+      // same path, so refreshing its token must not cut the playing feed.
+      const tokenRefresh =
+        serviceOf(before) === 'strmfree' &&
+        before.manifestUrl.split('?')[0] === next.manifestUrl.split('?')[0];
+      if (!tokenRefresh) channel.rejected.delete(next.serverId);
+      if (!tokenRefresh && current && current.serverId === next.serverId) moved = true;
     }
     merged.push(before ? { ...before, ...next } : next);
   }
@@ -490,6 +520,20 @@ export function newGeneration(channel: MediaChannel): void {
   channel.announced.clear();
   channel.readingSince = 0;
   channel.lastSegmentAt = 0;
+  channel.publishGapAt = 0;
+}
+
+/** True once this channel has fetched media, including before a door change. */
+export function hasPlayed(channel: MediaChannel): boolean {
+  return channel.lastAppSequence >= 0;
+}
+
+/** Minimum spacing between automatic door changes. */
+export const FAILOVER_INTERVAL_MS = 15_000;
+
+/** A recent move is still being given time to produce media. */
+export function failoverAllowed(channel: MediaChannel, now = Date.now()): boolean {
+  return now - channel.lastFailoverAt >= FAILOVER_INTERVAL_MS;
 }
 
 /**
@@ -509,7 +553,19 @@ export function replaceUpstream(
   if (index >= 0) {
     const before = channel.upstreams[index];
     channel.upstreams[index] = upstream;
-    if (before && before.manifestUrl !== upstream.manifestUrl) newGeneration(channel);
+    if (before && before.manifestUrl !== upstream.manifestUrl) {
+      const tokenRefresh =
+        serviceOf(before) === 'strmfree' &&
+        before.manifestUrl.split('?')[0] === upstream.manifestUrl.split('?')[0];
+      if (tokenRefresh) {
+        // Renewing the signature does not make another feed. Keep the playing
+        // generation and its buffer, but reopen the playlist so a master URL
+        // with the old signature is not kept behind the fresh upstream URL.
+        channel.mediaUri = null;
+      } else {
+        newGeneration(channel);
+      }
+    }
     return;
   }
   channel.upstreams.push(upstream);
@@ -534,6 +590,23 @@ export function serviceOf(upstream: ChannelUpstream): string {
   if (upstream.direct) return 'direct';
   if (upstream.personal) return 'personal';
   return '';
+}
+
+/**
+ * A measured STRMfree door is the primary service. Its CDN, external CDN,
+ * origin and mirror have proved steadier than the direct scrapers, so picture
+ * sharpness alone must not put a direct feed ahead of a healthy STRMfree feed.
+ *
+ * The bonus applies only after media has actually answered. An unmeasured
+ * STRMfree door stays below a working direct feed, which remains the failover.
+ * Within STRMfree, quality, freshness and latency still order the doors.
+ */
+export const STRMFREE_DOOR_BONUS = 1_000;
+
+/** The rank a door is tried at: measured STRMfree first, then every fallback. */
+export function doorRank(upstream: ChannelUpstream, score: number, measured: boolean): number {
+  if (measured && serviceOf(upstream) === 'strmfree') return score + STRMFREE_DOOR_BONUS;
+  return score;
 }
 
 /**
@@ -574,6 +647,7 @@ export function preferService(channel: MediaChannel, service: string): boolean {
   channel.rejected.delete(target.serverId);
   newGeneration(channel);
   channel.failovers += 1;
+  channel.lastFailoverAt = Date.now();
   return true;
 }
 
@@ -589,10 +663,16 @@ export function preferBest(channel: MediaChannel): boolean {
   if (!best) return false;
   const current = currentUpstream(channel);
   if (current && current.serverId === best.serverId) return true;
+  // CDN, origin and mirror measurements reorder on every poll. They are
+  // doors of the same primary feed, not a reason to cut a picture that is
+  // already playing. Only a fallback is promoted back to STRMfree; within
+  // STRMfree, ingest moves doors when the active one actually fails.
+  if (current && serviceOf(current) === 'strmfree' && serviceOf(best) === 'strmfree') return true;
   channel.upstreamIndex = 0;
   channel.rejected.delete(best.serverId);
   newGeneration(channel);
   channel.failovers += 1;
+  channel.lastFailoverAt = Date.now();
   return true;
 }
 
@@ -610,11 +690,22 @@ const SERVICE_LABELS: Record<string, string> = {
   daddylive: 'DaddyLive',
   direct: 'Direct',
   personal: 'Your own source',
+  ak47live: 'AK47Live',
 };
 
-/** The services this channel has a door of, by their own name. */
-export function servicesOf(channel: MediaChannel): { id: string; label: string; doors: number }[] {
-  const services = new Map<string, { id: string; label: string; doors: number }>();
+/**
+ * The services this channel has a door of, by their own name.
+ *
+ * The order is the order the app reads them in: STRMfree first when its media
+ * answered, then the mirror, PPV pages and direct carriers as failover.
+ */
+function qualityHeight(quality: string | undefined): number {
+  const text = quality?.trim() ?? '';
+  return Number(/\d{2,5}\s*[x×]\s*(\d{3,4})/i.exec(text)?.[1] ?? /(\d{3,4})\s*[pi]/i.exec(text)?.[1] ?? 0);
+}
+
+export function servicesOf(channel: MediaChannel): { id: string; label: string; doors: number; hdAvailable?: boolean }[] {
+  const services = new Map<string, { id: string; label: string; doors: number; hdAvailable?: boolean }>();
   for (const upstream of channel.upstreams) {
     const id = serviceOf(upstream);
     if (!id) continue;
@@ -629,7 +720,19 @@ export function servicesOf(channel: MediaChannel): { id: string; label: string; 
       doors: 1,
     });
   }
-  return [...services.values()].sort((a, b) => b.doors - a.doors);
+  if (hasPlayed(channel) && qualityHeight(channel.quality) < 720) {
+    for (const [id, entry] of services) {
+      entry.hdAvailable = channel.upstreams.some((upstream) =>
+        serviceOf(upstream) === id &&
+        qualityHeight(upstream.quality) >= 720 &&
+        !channel.rejected.has(upstream.serverId)
+      );
+    }
+  }
+  // STRMfree is the primary service; the others are its failover. Within one
+  // group, the service with the most doors comes first.
+  const rank = (id: string): number => (id === 'strmfree' ? 0 : 1);
+  return [...services.values()].sort((a, b) => rank(a.id) - rank(b.id) || b.doors - a.doors);
 }
 
 /** Every channel the app is hosting. */
@@ -675,11 +778,13 @@ export function holdSegment(channel: MediaChannel, segment: HeldSegment): void {
   }
   channel.segments.set(segment.name, segment);
   // The app's own numbering follows what it holds: the next feed the channel
-  // reads continues after the last segment of this one.
+  // reads continues after the last segment of this one. Downloading another
+  // filename for a sequence already held is not live-edge progress and must
+  // not keep a stalled door alive.
   if (segment.sequence > channel.lastAppSequence) {
     channel.lastAppSequence = segment.sequence;
+    channel.lastSegmentAt = Date.now();
   }
-  channel.lastSegmentAt = Date.now();
 }
 
 /** Forgets the segments that fell out of the window. */
@@ -695,21 +800,28 @@ export function forgetSegments(channel: MediaChannel, keep: readonly string[]): 
 /** How many segments the server publishes at most.
  *
  * The published window is the player's entire world: a player that wants a
- * deep buffer can only ever buffer what this window lists. Eight segments
- * left the player about two segments of cushion, and every hiccup upstream
- * drained them into a stall. Twenty segments (about two minutes) is the
- * reserve the player lives on: it starts a minute behind the edge, fills
- * its buffer from the window, and rides out whatever the upstream does.
+ * deep buffer can only ever buffer what this window lists. Forty segments
+ * leave room for the fixed seventy-five-second delay, media ahead to play,
+ * and a bad patch upstream without forcing playback forward to the live edge.
  */
-export const MAX_PUBLISHED_SEGMENTS = 20;
+export const MAX_PUBLISHED_SEGMENTS = 40;
 
 /**
- * How many segments the server wants before it answers a playlist.
+ * The contiguous window needed before the first playlist is published.
  *
- * One segment is not enough to play: the player would ask for the next one
- * before the server had it, and the picture would stutter on every boundary.
+ * This is deliberately separate from the steady-state reserve: three typical
+ * four-second segments are enough to start while the older segments are still
+ * being prefetched. Established reloads never wait for this threshold again.
  */
-export const MIN_PUBLISHED_SEGMENTS = 3;
+export const INITIAL_PUBLISHED_SEGMENTS = (() => {
+  const configured = Number(process.env.ARENA_INITIAL_PUBLISHED_SEGMENTS ?? 3);
+  return Number.isInteger(configured) && configured > 0
+    ? Math.min(configured, MAX_PUBLISHED_SEGMENTS)
+    : 3;
+})();
+
+/** The deeper reserve the ingest loop keeps filling after playback starts. */
+export const STEADY_STATE_RESERVE_SEGMENTS = 32;
 
 /** How long a gap in the upstream is tolerated before the window restarts. */
 const GAP_RESET_MS = 12_000;
@@ -753,10 +865,21 @@ export interface PublishedSegment {
 }
 
 export function publishableWindow(channel: MediaChannel): PublishedSegment[] {
-  const held = [...channel.segments.values()].sort((a, b) => a.sequence - b.sequence);
+  // A provider can rename the same segment when a playlist or token changes.
+  // Such duplicates are not holes in the stream. Keep the identity already
+  // shown to the player; otherwise use the newest downloaded copy.
+  const uniqueBySequence = new Map<number, HeldSegment>();
+  for (const segment of channel.segments.values()) {
+    const existing = uniqueBySequence.get(segment.sequence);
+    if (!existing || !channel.publishedAs.has(existing.name)) {
+      uniqueBySequence.set(segment.sequence, segment);
+    }
+  }
+  const held = [...uniqueBySequence.values()].sort((a, b) => a.sequence - b.sequence);
   if (held.length === 0) {
     // Nothing at all came in - the floor is released so the server can start
     // the window again from whatever arrives next.
+    channel.publishGapAt = 0;
     if (channel.publishFloor >= 0 && Date.now() - channel.floorSetAt > GAP_RESET_MS) {
       channel.publishFloor = -1;
       channel.floorSetAt = 0;
@@ -778,17 +901,22 @@ export function publishableWindow(channel: MediaChannel): PublishedSegment[] {
     runStart = segment.sequence;
   }
 
-  const bySequence = new Map(held.map((segment) => [segment.sequence, segment]));
+  // An established run keeps its place while a later run is still separated
+  // by a hole. Selecting that later run merely because it has three segments
+  // would throw away media the player has already seen and strand the hole.
+  const established = channel.nextPublishSequence > 0
+    ? held.find((segment) => segment.sequence >= channel.publishFloor && channel.publishedAs.has(segment.name))
+    : undefined;
 
-  // The window starts at the floor - or at the run, when the floor points at a
-  // segment the server has already thrown away. Never before the floor: the
-  // window only moves forward.
-  let start = Math.max(channel.publishFloor, runStart);
-  if (!bySequence.has(start) || start > newest.sequence) start = runStart;
+  // The window starts at the established run - or at the newest run when the
+  // old one has completely left the cache. Never before the floor: the window
+  // only moves forward.
+  let start = established?.sequence ?? Math.max(channel.publishFloor, runStart);
+  if (!uniqueBySequence.has(start) || start > newest.sequence) start = runStart;
 
   const window: HeldSegment[] = [];
-  for (let sequence = start; bySequence.has(sequence); sequence++) {
-    const segment = bySequence.get(sequence);
+  for (let sequence = start; uniqueBySequence.has(sequence); sequence++) {
+    const segment = uniqueBySequence.get(sequence);
     if (!segment) break;
     window.push(segment);
   }
@@ -798,7 +926,7 @@ export function publishableWindow(channel: MediaChannel): PublishedSegment[] {
   // yet. A window of one segment cannot be played, so the longest run the
   // server holds is used instead - the window catches up with the live edge
   // as soon as the missing segment is there.
-  if (window.length < MIN_PUBLISHED_SEGMENTS) {
+  if (!established && window.length < INITIAL_PUBLISHED_SEGMENTS) {
     const longest = longestRun(held);
     if (longest.length > window.length) {
       const longestStart = longest[0]?.sequence ?? start;
@@ -810,6 +938,28 @@ export function publishableWindow(channel: MediaChannel): PublishedSegment[] {
     }
   }
 
+  // A permanent hole must not freeze the established window forever. Give the
+  // missing segment a bounded chance to arrive; after that, a complete later
+  // run replaces the window under new, monotonic application numbers. The old
+  // identities stay cached and keep their numbers for any forward seek still
+  // referring to them.
+  const separated = Boolean(established && (window.at(-1)?.sequence ?? start) < newest.sequence);
+  if (separated) {
+    if (!channel.publishGapAt) channel.publishGapAt = Date.now();
+    const replacement = held.filter((segment) => segment.sequence >= runStart);
+    if (
+      Date.now() - channel.publishGapAt > GAP_RESET_MS &&
+      replacement.length >= INITIAL_PUBLISHED_SEGMENTS
+    ) {
+      window.length = 0;
+      window.push(...replacement);
+      start = runStart;
+      channel.publishGapAt = 0;
+    }
+  } else {
+    channel.publishGapAt = 0;
+  }
+
   // The newest segments of the run: the player is closest to the action, and
   // the window slides with them.
   while (window.length > MAX_PUBLISHED_SEGMENTS) {
@@ -819,6 +969,12 @@ export function publishableWindow(channel: MediaChannel): PublishedSegment[] {
   }
 
   if (window.length === 0) return [];
+
+  // Segments finish downloading out of order. Do not publish a one-fragment
+  // newest run and move the floor past a usable contiguous run that is still
+  // arriving. Once the small initial window exists, the deeper reserve grows
+  // behind the same monotonic floor without blocking playback again.
+  if (channel.publishFloor < 0 && window.length < INITIAL_PUBLISHED_SEGMENTS) return [];
 
   // The app's own sequence numbers, handed out in publish order.
   //
@@ -853,6 +1009,35 @@ export function publishableWindow(channel: MediaChannel): PublishedSegment[] {
   }
 
   return published;
+}
+
+/**
+ * Keeps one cache identity per sequence, with the published window protected.
+ * Renamed copies neither consume the reserve nor evict the identity whose
+ * application sequence the player already knows.
+ */
+export function retainedSegmentNames(
+  channel: MediaChannel,
+  limit: number,
+  published: readonly PublishedSegment[],
+): string[] {
+  const required = new Set(published.map((entry) => entry.segment.name));
+  const preferred = new Map<number, HeldSegment>();
+  const rank = (segment: HeldSegment): number =>
+    required.has(segment.name) ? 2 : channel.publishedAs.has(segment.name) ? 1 : 0;
+
+  for (const segment of channel.segments.values()) {
+    const existing = preferred.get(segment.sequence);
+    if (!existing || rank(segment) >= rank(existing)) preferred.set(segment.sequence, segment);
+  }
+
+  const keep = new Set(required);
+  const target = Math.max(required.size, Math.floor(limit));
+  for (const segment of [...preferred.values()].sort((a, b) => b.sequence - a.sequence)) {
+    if (keep.size >= target) break;
+    keep.add(segment.name);
+  }
+  return [...keep];
 }
 
 /**

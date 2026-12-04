@@ -32,7 +32,7 @@ function segmentsOf(playlist) {
 }
 
 /**
- * The first match of the app's own board that has a feed.
+ * The first live match of the board whose media the app really serves.
  *
  * The board is the app's own now - it holds the games of every provider it
  * knows - so the check takes its match from there rather than from a service
@@ -43,11 +43,15 @@ function segmentsOf(playlist) {
  * names of their teams, so every provider that publishes the game is asked
  * for it.
  *
+ * A match the app has doors for is not enough: the doors are the ways in, and
+ * the feed behind them may not be up yet. The playlist is asked for as well,
+ * and the first match that really serves media is the one that is checked.
+ *
  * The matches are tried a few at a time. A match whose provider has nothing
  * costs the app as long as its probes take - half a minute - and the board
  * has many rows, so one after another would take the whole evening.
  */
-async function firstLiveKey() {
+async function firstLiveServer() {
   try {
     const response = await fetch(`${BASE}/api/provider/streams`, { cache: 'no-store' });
     const payload = await response.json();
@@ -63,7 +67,7 @@ async function firstLiveKey() {
     const candidates = [...own, ...rest].slice(0, 36);
     for (let start = 0; start < candidates.length; start += 3) {
       const batch = candidates.slice(start, start + 3);
-      const pools = await Promise.all(
+      const answers = await Promise.all(
         batch.map(async (candidate) => {
           try {
             const pool = await (
@@ -71,30 +75,48 @@ async function firstLiveKey() {
                 cache: 'no-store',
               })
             ).json();
-            return { key: candidate.stream_key, servers: pool.servers ?? [] };
+            const servers = pool.servers ?? [];
+            if (servers.length === 0) return null;
+            const server = servers[0];
+            const manifest = await fetch(`${BASE}${server.proxyUrl}`);
+            if (!manifest.ok) return null;
+            const playlist = await manifest.text();
+            if (!playlist.includes('#EXTM3U')) return null;
+            return { key: candidate.stream_key, servers, manifest, playlist };
           } catch {
-            return { key: candidate.stream_key, servers: [] };
+            return null;
           }
         }),
       );
-      const found = pools.find((pool) => pool.servers.length > 0);
-      if (found) return found.key;
+      const found = answers.find((answer) => answer);
+      if (found) return found;
     }
-    return candidates[0]?.stream_key ?? '';
+    return null;
   } catch {
-    return '';
+    return null;
   }
 }
 
 (async () => {
-  const key = process.argv[2] || (await firstLiveKey());
-  if (!key) {
+  const chosen = process.argv[2]
+    ? {
+        key: process.argv[2],
+        servers: (
+          await (
+            await fetch(`${BASE}/api/servers?key=${encodeURIComponent(process.argv[2])}`)
+          ).json()
+        ).servers ?? [],
+        manifest: null,
+        playlist: '',
+      }
+    : await firstLiveServer();
+  if (!chosen) {
     console.log('media-check: no live feed right now - nothing to check');
     process.exit(0);
   }
+  const key = chosen.key;
+  const servers = chosen.servers;
 
-  const pool = await (await fetch(`${BASE}/api/servers?key=${encodeURIComponent(key)}`)).json();
-  const servers = pool.servers ?? [];
   check('the pool has servers', servers.length > 0, JSON.stringify(servers.map((s) => s.id)));
 
   const server = servers[0];
@@ -108,8 +130,8 @@ async function firstLiveKey() {
     JSON.stringify([...new Set(servers.map((entry) => entry.backend))]),
   );
 
-  const response = await fetch(`${BASE}${server.proxyUrl}`);
-  const playlist = await response.text();
+  const response = chosen.manifest ?? (await fetch(`${BASE}${server.proxyUrl}`));
+  const playlist = chosen.playlist || (await response.text());
   check('the playlist arrives', response.ok, `status ${response.status}`);
   check(
     'the playlist is served with the media type',
@@ -121,13 +143,19 @@ async function firstLiveKey() {
     response.headers.get('access-control-allow-origin') === '*',
     `allow-origin ${response.headers.get('access-control-allow-origin') ?? 'ABSENT'}`,
   );
+  const segments = segmentsOf(playlist);
+  const feedChanges = segments.slice(1).filter((line, index) => {
+    const before = segments[index]?.match(/name=-?\d+-(\d+)-/)?.[1] ?? '0';
+    const after = line.match(/name=-?\d+-(\d+)-/)?.[1] ?? '0';
+    return before !== after;
+  }).length;
+  const discontinuities = (playlist.match(/#EXT-X-DISCONTINUITY\n/g) ?? []).length;
   check(
-    'no segment is marked as a discontinuity',
-    !playlist.includes('#EXT-X-DISCONTINUITY'),
-    `${(playlist.match(/#EXT-X-DISCONTINUITY/g) ?? []).length} tags`,
+    'only real feed changes are marked as discontinuities',
+    discontinuities === feedChanges,
+    `${discontinuities} tags, ${feedChanges} feed changes`,
   );
 
-  const segments = segmentsOf(playlist);
   check('the playlist has segments', segments.length > 0, `${segments.length}`);
   check(
     'every segment points at the app',

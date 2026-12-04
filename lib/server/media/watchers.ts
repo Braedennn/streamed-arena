@@ -81,6 +81,12 @@ export function removeWatcher(key: string, session: string): boolean {
   return registry().watchers.delete(watcherId(key, session));
 }
 
+/** True while any page is watching; background board probes yield to playback. */
+export function hasWatchers(): boolean {
+  pruneWatchers();
+  return registry().watchers.size > 0;
+}
+
 /** How many pages are watching a match. */
 export function watcherCount(key: string): number {
   pruneWatchers();

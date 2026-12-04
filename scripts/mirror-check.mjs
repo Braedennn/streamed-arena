@@ -9,10 +9,8 @@
 //
 //   - the board carries the mirror's events, matched to no one's name but
 //     the teams on the line
-//   - the edge answers its token door, and the playlist it guards answers
-//     with live media - when the edge is in a mood to serve plain HTTP at
-//     all (it sometimes switches its segments to its peer swarm; a refused
-//     feed is reported, not failed)
+//   - the edge answers its token door, the hosted playlist is a real HLS
+//     window with segments, and a segment answers with MPEG-TS video
 //   - the servers a mirror match resolves to are the app's own, and the
 //     player is only ever pointed at this app
 //
@@ -51,8 +49,31 @@ check(
   mirror.every((stream) => /^daddylive-[0-9-]+$/.test(String(stream.stream_key ?? ''))),
   'no colons, no flags',
 );
+/**
+ * The mirror writes the games of the US day in its own clock, so the hour of
+ * an event is not the hour it is on at this machine. The app places every
+ * event on the day that is closest to now and marks it on when it is inside
+ * the window around that hour.
+ *
+ * The check asks the same question the app answers: is the event inside its
+ * window? A mirror that has nothing on right now is not a failure - the
+ * slate runs with the US evening - so what is checked is the rule, on every
+ * event the board carries.
+ */
+const nowSeconds = Math.floor(Date.now() / 1000);
+const onAir = (stream) => {
+  const at = Number(stream.match_timestamp ?? 0);
+  if (!at) return false;
+  const delta = Math.abs(nowSeconds - at);
+  return delta < 2.5 * 3600 || delta > 21.5 * 3600;
+};
 const live = mirror.filter((stream) => Array.isArray(stream.live_sources) && stream.live_sources.includes('live'));
-check('some mirror events are marked live', live.length > 0, `${live.length} live`);
+const mislaid = mirror.filter((stream) => onAir(stream) !== (stream.live_sources ?? []).includes('live'));
+check(
+  'the mirror events are marked by their own clock',
+  mislaid.length === 0,
+  mislaid.length === 0 ? `${live.length} on air of ${mirror.length}` : `${mislaid.length} of ${mirror.length} are marked wrong`,
+);
 
 /* ------------------------------------------------------------------ */
 /* One live event, end to end                                          */
@@ -80,28 +101,46 @@ if (sample) {
     'labels are carried',
   );
 
-  const top = rows[0];
+  const top = rows.find((row) => String(row.proxyUrl ?? '').startsWith('/api/media/manifest'));
   if (top?.proxyUrl) {
     const manifest = await fetch(`${BASE}${top.proxyUrl}`, { cache: 'no-store' });
-    const body = manifest.ok ? await manifest.text() : '';
-    const segments = [...body.matchAll(/^\/api\/media\/segment[^\n]+$/gm)].length;
+    const body = await manifest.text();
+    const segmentLines = body
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith('/api/media/segment'));
+    const isPlaylist = body.includes('#EXTM3U');
     check(
       'the hosted playlist answers with the app media',
-      manifest.ok && body.includes('#EXTM3U') && segments > 0,
-      manifest.ok ? `sequence ${body.match(/MEDIA-SEQUENCE:(\d+)/)?.[1] ?? '?'}` : `status ${manifest.status}`,
+      manifest.ok && isPlaylist && segmentLines.length > 0,
+      !manifest.ok
+        ? `status ${manifest.status}`
+        : !isPlaylist
+          ? 'the answer is not an HLS playlist'
+          : segmentLines.length === 0
+            ? 'the playlist has no hosted video segments'
+            : `${segmentLines.length} hosted segment(s), sequence ${body.match(/MEDIA-SEQUENCE:(\d+)/)?.[1] ?? '?'}`,
     );
-    if (segments > 0) {
-      const segmentPath = body.split('\n').find((line) => line.startsWith('/api/media/segment'))?.trim() ?? '';
+
+    const segmentPath = manifest.ok ? segmentLines[0] : '';
+    if (segmentPath) {
       const segment = await fetch(`${BASE}${segmentPath}`, { cache: 'no-store' });
       const head = Buffer.from(await segment.arrayBuffer()).subarray(0, 4);
-      check('the hosted segment is video', segment.ok && head[0] === 0x47, `${head.toString('hex')} (0x47 is an MPEG-TS packet)`);
+      check(
+        'the hosted segment is video',
+        segment.ok && head[0] === 0x47,
+        `status ${segment.status}, first bytes ${head.toString('hex') || 'none'} (0x47 is an MPEG-TS packet)`,
+      );
     } else {
-      results.push({
-        name: 'the hosted segment is video',
-        pass: true,
-        detail: 'the edge is not serving plain segments right now - the feed is refused until it does',
-      });
+      check(
+        'the hosted segment is video',
+        false,
+        manifest.ok ? 'there is no hosted segment to fetch' : `playlist status ${manifest.status}`,
+      );
     }
+  } else {
+    check('the hosted playlist answers with the app media', false, 'the event has no hosted playlist');
+    check('the hosted segment is video', false, 'there is no hosted playlist to take a segment from');
   }
 }
 

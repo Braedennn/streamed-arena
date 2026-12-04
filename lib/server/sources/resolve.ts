@@ -26,26 +26,60 @@ import {
   parseEspnGameId,
   type EspnBoardGame,
 } from '@/lib/server/board';
-import { strictMode } from '@/lib/server/mode';
+import { scrapersOnly, strictMode } from '@/lib/server/mode';
 import { providerMatchName } from '@/lib/server/streamfree';
 import { resolveDirectSources } from '@/lib/server/direct/resolve';
-import { probeCandidate } from '@/lib/server/direct/probe';
+import { probeCandidate, refusedByProbe } from '@/lib/server/direct/probe';
+import { automaticQualityAllowed } from '@/lib/server/media/quality';
 import { providerFeedsFor, providerMatchById, providerMatchesForMatch } from '@/lib/server/sources/providers';
+import { preferNamedBroadcasts } from '@/lib/server/sources/broadcast';
+import { isEmbedPage } from '@/lib/server/sources/providers/embed';
 import { teamsOfTitle } from '@/lib/server/sources/providers/names';
 import type { ProviderFeedCandidate, ProviderMatch } from '@/lib/server/sources/providers';
 import type { SourceCandidate } from '@/lib/server/sources/types';
+import {
+  prepareAk47LiveCatalog,
+  resolveAk47LiveCandidates,
+} from '@/lib/server/sources/providers/ak47live';
+import { selectStartupSources } from '@/lib/server/sources/selection';
 
 const CACHE_TTL_MS = 20_000;
 /** How many candidates are measured at the same time. */
 const PROBE_CONCURRENCY = 4;
 /** How many candidates are measured at all. */
 const MAX_PROBES = 12;
+/**
+ * How long the measurement of a match may take.
+ *
+ * The measurement opens the playlist of every feed and fetches a segment of
+ * it. A provider that does not answer makes that slow - and a match must not
+ * wait for the slowest of them: the feeds that were not measured in time are
+ * kept as doors all the same, and the server reads them when the doors in
+ * front of them are done.
+ */
+const PROBE_DEADLINE_MS = 8_000;
 
+/**
+ * The score of a feed that has not answered yet.
+ *
+ * It is below every measured feed, so the doors that do answer are read
+ * first. The feed is still a door: the app reads it as soon as it answers.
+ */
+const UNMEASURED_SCORE = -100;
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+// A sharper picture wins over a small difference in lag. One quality tier is
+// worth more than the whole measured freshness penalty, so a healthy 1080p
+// feed that is a minute behind is not displaced by a fresh 720p feed.
 const QUALITY_WEIGHT: Record<string, number> = {
-  '2160p': 40,
-  '1080p': 30,
-  '720p': 20,
-  '540p': 10,
+  '2160p': 200,
+  '1080p': 150,
+  '720p': 100,
+  '540p': 50,
+  '480p': 40,
+  '400p': 25,
+  SD: 30,
 };
 
 /**
@@ -80,6 +114,16 @@ export interface ResolvedSource {
   readonly mediaSequence: number;
   /** The ranking: the sharper and the fresher, the better. */
   readonly score: number;
+  /**
+   * True when the feed did not answer when it was asked.
+   *
+   * The feed is not thrown away: it is the right feed of the right match -
+   * the provider published it for these two teams - and it is kept as a door
+   * of the match. The provider may not have switched the match on yet, the
+   * token may have expired, the edge may be cold. The server reads the door
+   * again and again, and the game plays the moment the feed answers.
+   */
+  readonly unmeasured: boolean;
 }
 
 /**
@@ -91,7 +135,13 @@ export interface ResolvedSource {
  */
 export function sourceId(candidate: SourceCandidate): string {
   let hash = 0x811c9dc5;
-  const text = `${candidate.providerId}|${candidate.identity ?? candidate.manifestUrl}|${candidate.playerUrl ?? ''}`;
+  // STRMfree rotates the signatures in its playlist query. They unlock the
+  // same backend; they are not a new feed and must not accumulate duplicate
+  // doors or move the player to another id on every token refresh.
+  const address = candidate.providerId === 'api:strmfree'
+    ? candidate.manifestUrl.split('?')[0]
+    : candidate.manifestUrl;
+  const text = `${candidate.providerId}|${candidate.identity ?? address}|${candidate.playerUrl ?? ''}`;
   for (let index = 0; index < text.length; index += 1) {
     hash ^= text.charCodeAt(index);
     hash = Math.imul(hash, 0x01000193) >>> 0;
@@ -105,6 +155,8 @@ export interface SourceResolution {
   readonly game: EspnBoardGame | null;
   /** The name the provider gives the match, when it knows one. */
   readonly providerName: string;
+  /** Bounded startup outcome, when no playable feed was found. */
+  readonly detail?: string;
 }
 
 /* ------------------------------------------------------------------ */
@@ -137,6 +189,7 @@ async function providerNameFor(streamKey: string): Promise<string> {
   } catch {
     // A provider that does not answer is asked again later.
   }
+  if (await scrapersOnly()) return '';
   return providerMatchName(streamKey);
 }
 
@@ -207,24 +260,49 @@ function isProviderFeed(candidate: SourceCandidate): boolean {
  *
  * Every provider that knows the match is asked for its feeds. A feed is
  * either a playlist the app can fetch itself, or the provider's own player -
- * and both are offered: the first is hosted by the app, the second is the
- * provider's own page with the match inside it.
+ * and both are doors: the first is hosted by the app as it is, the second is
+ * opened in the app's own browser when the door is read.
+ *
+ * A feed that is only a page is kept even when the page cannot be opened yet.
+ * The match may not have started - the provider's page answers with its
+ * "offline" notice until it does - and that is a state of the door, not of the
+ * feed. The door is kept, the app opens the page again and again, and the game
+ * plays the moment the page answers.
  */
 function providerCandidatesOf(
   feeds: readonly ProviderFeedCandidate[],
+  networks: readonly string[] = [],
 ): SourceCandidate[] {
   const candidates: SourceCandidate[] = [];
   const seen = new Set<string>();
+  // Station names are compared within each provider. DaddyLive names actual
+  // stations ("ESPN USA" or "TSN3"), while STRMfree names its feed after the
+  // match; comparing across providers would discard STRMfree for not calling
+  // itself ESPN. Each provider keeps its own fallback when no station matches.
+  const selected = [...new Set(feeds.map((candidate) => candidate.providerId))].flatMap((providerId) =>
+    preferNamedBroadcasts(
+      feeds.filter((candidate) => candidate.providerId === providerId),
+      networks,
+      (candidate) => candidate.feed.title || candidate.event.title,
+    ),
+  );
 
-  for (const candidate of feeds) {
+  for (const candidate of selected) {
     const feed = candidate.feed;
-    // A feed the app cannot host is not offered at all - not as the
-    // provider's own player page. The page is somebody else's player: it
-    // carries their ads and their bookkeeping, and the user asked for the
-    // match, not for that. When the app cannot host the feed, the watch
-    // page says the app is looking.
-    if (!feed.manifestUrl) continue;
-    const key = `${candidate.providerId}|${feed.manifestUrl ?? ''}|${feed.playerUrl ?? ''}`;
+    // The page of a feed the app has to open for itself. It is a door when
+    // the page is one the app's own browser is allowed to open.
+    const page =
+      !feed.manifestUrl && feed.playerUrl && isEmbedPage(feed.playerUrl)
+        ? feed.playerUrl
+        : '';
+    // The page of a feed the provider publishes on one of its own pages: the
+    // app opens that page itself and takes the address out of it.
+    const ownPage = !feed.manifestUrl && !page ? (feed.embedUrl ?? '') : '';
+    // A feed the app can neither fetch nor open is not offered at all: there
+    // is no door to it. The page of somebody else's player carries their ads
+    // and their bookkeeping, and the user asked for the match, not for that.
+    if (!feed.manifestUrl && !page && !ownPage) continue;
+    const key = `${candidate.providerId}|${feed.manifestUrl ?? ''}|${feed.playerUrl ?? ''}|${feed.embedUrl ?? ''}`;
     if (seen.has(key)) continue;
     seen.add(key);
     candidates.push({
@@ -234,8 +312,10 @@ function providerCandidatesOf(
       manifestUrl: feed.manifestUrl ?? '',
       // A feed that came from a page is known by the page, not by the
       // address the page led to: that address carries a token, and the token
-      // changes when the page is opened again.
-      identity: feed.embedUrl,
+      // changes when the page is opened again. A feed that came straight from
+      // an address is known by that address - and by nothing else, so two
+      // feeds of the same service do not share an id.
+      identity: feed.embedUrl ?? (page || undefined),
       referers: feed.referers,
       quality: feed.quality,
       network: candidate.event.network,
@@ -255,11 +335,12 @@ function providerCandidatesOf(
  */
 async function providerCandidates(
   matches: readonly ProviderMatch[],
+  networks: readonly string[],
   onMore?: (feeds: readonly ProviderFeedCandidate[]) => void,
 ): Promise<SourceCandidate[]> {
   if (matches.length === 0) return [];
   const feeds = await providerFeedsFor(matches, onMore);
-  return providerCandidatesOf(feeds);
+  return providerCandidatesOf(feeds, networks);
 }
 
 /** The candidates of every source, before they are measured. */
@@ -285,6 +366,15 @@ async function candidatesFor(
   return [];
 }
 
+function debugAddress(raw: string): string {
+  try {
+    const url = new URL(raw);
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return '(invalid address)';
+  }
+}
+
 /** What the resolver did, when the app is asked to say it out loud. */
 function trace(message: string): void {
   if (process.env.ARENA_MEDIA_DEBUG === '1') console.log(`[sources] ${message}`);
@@ -292,25 +382,62 @@ function trace(message: string): void {
 
 /** The score of a measured feed: the sharper and the fresher, the better. */
 function scoreOf(quality: string, edgeAgeSeconds: number, latencyMs: number): number {
-  const qualityWeight = QUALITY_WEIGHT[quality] ?? 12;
+  const qualityWeight = QUALITY_WEIGHT[quality] ?? 60;
   const lag = Number.isFinite(edgeAgeSeconds) ? Math.min(edgeAgeSeconds, 90) : 90;
   return qualityWeight - lag * 0.5 - Math.min(latencyMs, 5_000) / 1_000;
+}
+
+/**
+ * A feed that did not answer, kept as a door of the match.
+ *
+ * The probe asks the door a question the door may not be able to answer right
+ * now: the provider may not have switched the match on yet, the token may
+ * have expired, the edge may be cold. That is the state of the door, not the
+ * state of the feed - so the feed is not thrown away. It stays behind the
+ * doors that do answer, and the app reads it as soon as it answers.
+ */
+function unmeasuredOf(candidate: SourceCandidate): ResolvedSource {
+  return {
+    id: sourceId(candidate),
+    candidate,
+    quality: candidate.quality || 'auto',
+    latencyMs: 0,
+    edgeAgeSeconds: Number.NaN,
+    mediaSequence: 0,
+    score: UNMEASURED_SCORE,
+    unmeasured: true,
+  };
 }
 
 /** Measures a few candidates at a time. */
 async function measure(
   candidates: readonly SourceCandidate[],
+  onMeasured?: (source: ResolvedSource) => void,
+  signal?: AbortSignal,
 ): Promise<ResolvedSource[]> {
   const results: ResolvedSource[] = [];
+  const isFallback = (candidate: SourceCandidate) => candidate.providerId === 'api:ak47live';
+  const eligible = candidates.filter((candidate) => isFallback(candidate) || automaticQualityAllowed(candidate.quality));
+  if (eligible.length === 0) return results;
+
+  // The feeds that are not measured are still doors of the match. They are
+  // measured the next time the match is looked up - and the server reads them
+  // when the doors in front of them stop answering.
+  const deadline = Date.now() + PROBE_DEADLINE_MS;
+  const toProbe = eligible.slice(0, MAX_PROBES);
+  for (const candidate of eligible.slice(MAX_PROBES)) {
+    results.push(unmeasuredOf(candidate));
+  }
+
   let cursor = 0;
 
   const runners = Array.from(
-    { length: Math.min(PROBE_CONCURRENCY, candidates.length) },
+    { length: Math.min(PROBE_CONCURRENCY, toProbe.length) },
     async () => {
       for (;;) {
         const index = cursor++;
-        if (index >= candidates.length) return;
-        const candidate = candidates[index];
+        if (index >= toProbe.length) return;
+        const candidate = toProbe[index];
         if (!candidate) return;
 
         // The provider's own player: there is nothing to fetch and nothing to
@@ -329,18 +456,61 @@ async function measure(
               scoreOf(quality, 30, 0) +
               (isProviderFeed(candidate) ? PROVIDER_BONUS : 0) -
               PLAYER_PENALTY,
+            unmeasured: true,
           });
           continue;
         }
 
+        // The measurement has a deadline: a provider that does not answer must
+        // not keep the match waiting. The feed is kept as a door all the same.
+        const left = deadline - Date.now();
+        if (left <= 0) {
+          results.push(unmeasuredOf(candidate));
+          continue;
+        }
+
+        // A feed the app has not opened yet: the page of the feed has to be
+        // opened before the feed can be measured. The door is kept all the
+        // same - the app opens the page when it reads the door.
+        if (!candidate.manifestUrl) {
+          results.push(unmeasuredOf(candidate));
+          continue;
+        }
+
+        const probeController = new AbortController();
+        const abortProbe = () => probeController.abort();
+        if (signal?.aborted) probeController.abort();
+        else signal?.addEventListener('abort', abortProbe, { once: true });
+        const probeTimer = setTimeout(abortProbe, left);
         try {
-          const probe = await probeCandidate(candidate.manifestUrl, candidate.referers);
+          const probe = await Promise.race([
+            probeCandidate(candidate.manifestUrl, candidate.referers, {
+              headers: candidate.requestHeaders,
+              guardExternal: candidate.guardExternal,
+              signal: probeController.signal,
+            }).catch(() => null),
+            sleep(left).then(() => null),
+          ]);
+          if (!probe) {
+            // Native doors remain retryable. The bounded fallback is offered
+            // only after it has proved a playlist and actual media bytes.
+            if (!isFallback(candidate)) results.push(unmeasuredOf(candidate));
+            continue;
+          }
           trace(
             `probe ${candidate.providerId} ${candidate.quality}: ok=${probe.ok} ${probe.reason} ${probe.variants
               .map((variant) => variant.quality)
-              .join(',')} ${candidate.manifestUrl}`,
+              .join(',')} ${debugAddress(candidate.manifestUrl)}`,
           );
-          if (!probe.ok) continue;
+          if (!probe.ok) {
+            // The door did not answer. A feed that is not on yet, a token
+            // that has expired and an edge that is cold all look like this,
+            // and none of them means the feed is not the match. The feed is
+            // kept as a door; only a feed the probe knows is not the live
+            // game - a recording of a game that is over - is left out.
+            if (!isFallback(candidate) && !refusedByProbe(probe.reason)) results.push(unmeasuredOf(candidate));
+            continue;
+          }
           const best = probe.variants[0];
           // The resolution the feed was measured at, when the feed names one.
           //
@@ -352,7 +522,8 @@ async function measure(
           // unknown, ranked below the ones it is equal to, and marked as SD.
           const measured = best?.quality ?? '';
           const quality = measured && measured !== 'auto' ? measured : candidate.quality || 'auto';
-          results.push({
+          if (!isFallback(candidate) && !automaticQualityAllowed(quality)) continue;
+          const measuredSource: ResolvedSource = {
             id: sourceId(candidate),
             candidate,
             quality,
@@ -362,9 +533,15 @@ async function measure(
             score:
               scoreOf(quality, probe.edgeAgeSeconds, probe.latencyMs) +
               (isProviderFeed(candidate) ? PROVIDER_BONUS : 0),
-          });
+            unmeasured: false,
+          };
+          results.push(measuredSource);
+          if (!isFallback(candidate)) onMeasured?.(measuredSource);
         } catch {
-          // A candidate that throws is a candidate that does not play.
+          if (!isFallback(candidate)) results.push(unmeasuredOf(candidate));
+        } finally {
+          clearTimeout(probeTimer);
+          signal?.removeEventListener('abort', abortProbe);
         }
       }
     },
@@ -380,30 +557,90 @@ async function measure(
 /* ------------------------------------------------------------------ */
 
 const CACHE_KEY = '__arena_match_sources__';
+const NATIVE_CACHE_KEY = '__arena_native_match_sources__';
 
 interface CacheEntry {
   at: number;
-  readonly resolution: SourceResolution;
+  resolution: SourceResolution;
+  /** The build that is still running, when one is. */
+  pending?: Promise<SourceResolution>;
 }
 
-function cache(): Map<string, CacheEntry> {
+function cache(nativeOnly = false): Map<string, CacheEntry> {
   const store = globalThis as unknown as Record<string, unknown>;
-  const existing = store[CACHE_KEY];
+  const key = nativeOnly ? NATIVE_CACHE_KEY : CACHE_KEY;
+  const existing = store[key];
   if (existing instanceof Map) return existing as Map<string, CacheEntry>;
   const created = new Map<string, CacheEntry>();
-  store[CACHE_KEY] = created;
+  store[key] = created;
   return created;
 }
 
 /** Forgets what is known about a match. */
 export function invalidateMatchSources(streamKey?: string): void {
-  if (streamKey) cache().delete(streamKey);
-  else cache().clear();
+  for (const nativeOnly of [false, true]) {
+    if (streamKey) cache(nativeOnly).delete(streamKey);
+    else cache(nativeOnly).clear();
+  }
 }
 
 /** The best feed first. The id breaks the tie. */
 function sortSources(sources: ResolvedSource[]): void {
   sources.sort((a, b) => (b.score - a.score) || a.id.localeCompare(b.id));
+}
+
+function appendSources(target: ResolvedSource[], additions: readonly ResolvedSource[]): void {
+  for (const source of additions) {
+    if (!target.some((known) => known.id === source.id)) target.push(source);
+  }
+}
+
+/** Adds newly measured doors without replacing the answer already in use. */
+function mergeLaterSources(
+  streamKey: string,
+  store: Map<string, CacheEntry>,
+  measured: readonly ResolvedSource[],
+): void {
+  if (measured.length === 0) return;
+  const entry = store.get(streamKey);
+  if (!entry) return;
+  const sources = entry.resolution.sources as ResolvedSource[];
+  for (const source of measured) {
+    if (sources.some((known) => known.id === source.id)) continue;
+    sources.push(source);
+  }
+  sortSources(sources);
+  entry.at = Date.now();
+}
+
+/** The broadcaster's own feeds, in the same shape as every other source. */
+function resolvedDirectSources(
+  direct: Awaited<ReturnType<typeof resolveDirectSources>> | null,
+): ResolvedSource[] {
+  if (!direct) return [];
+  return direct.sources
+    .filter((source) => automaticQualityAllowed(source.quality))
+    .map((source) => {
+      const candidate: SourceCandidate = {
+        providerId: 'direct',
+        providerLabel: source.carrierLabel,
+        title: source.title || source.carrierLabel,
+        manifestUrl: source.manifestUrl,
+        referers: source.referers,
+        quality: source.quality,
+        network: source.carrierLabel,
+      };
+      return {
+        id: sourceId(candidate),
+        candidate,
+        quality: source.quality,
+        latencyMs: source.latencyMs,
+        edgeAgeSeconds: source.edgeAgeSeconds,
+        mediaSequence: source.mediaSequence,
+        score: scoreOf(source.quality, source.edgeAgeSeconds, source.latencyMs),
+        unmeasured: false,
+      };
+    });
 }
 
 /**
@@ -417,77 +654,179 @@ async function addLaterFeeds(
   streamKey: string,
   store: Map<string, CacheEntry>,
   feeds: readonly ProviderFeedCandidate[],
+  networks: readonly string[],
 ): Promise<void> {
-  const candidates = await providerCandidatesOf(feeds);
+  const candidates = providerCandidatesOf(feeds, networks);
   if (candidates.length === 0) return;
-  const measured = await measure(candidates.slice(0, MAX_PROBES));
-  if (measured.length === 0) return;
-  const entry = store.get(streamKey);
-  if (!entry) return;
-  const sources = entry.resolution.sources as ResolvedSource[];
-  for (const source of measured) {
-    if (sources.some((known) => known.id === source.id)) continue;
-    sources.push(source);
-  }
-  sortSources(sources);
-  // The answer is newer now: the feeds that came with it are newer too.
-  entry.at = Date.now();
+  const measured = await measure(candidates);
+  mergeLaterSources(streamKey, store, measured);
 }
 
 /**
  * The feeds of a match, from every source, ranked.
  *
- * The provider APIs come first: they are the services that publish the games
- * behind a subscription, and they are asked for every match the app knows.
- * The free channels follow - they are worth having when the network that
- * carries the game is free - and the broadcasters' own pages are only read
- * when the app is on its own.
+ * STRMfree leads when its media answers. Other provider APIs, free channels
+ * and direct carrier pages join as failover. Strict mode remains the explicit
+ * exception: it asks the direct carrier and nobody else.
  */
-export async function resolveMatchSources(streamKey: string): Promise<SourceResolution> {
-  const store = cache();
+async function resolveSources(streamKey: string, nativeOnly: boolean): Promise<SourceResolution> {
+  const store = cache(nativeOnly);
   const cached = store.get(streamKey);
-  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.resolution;
+  if (cached) {
+    // A build that is still running is shared. Later provider and backup
+    // answers join the same cached resolution as they arrive.
+    if (cached.pending) return cached.pending;
+    if (Date.now() - cached.at < CACHE_TTL_MS) return cached.resolution;
+  }
 
-  // The app on its own asks nobody but the broadcaster: not the provider, not
-  // the free channel index, not Pluto. The switch is read first, because it
-  // decides who may be contacted at all.
-  const strict = await strictMode();
+  // The answer is put in the book before the providers are asked, so the feeds
+  // of a provider that answers late have somewhere to go: they are added to
+  // this very answer, and they are there the next time the match is looked
+  // up. The book holds the build as well, so a second caller waits for the
+  // answer instead of starting a second one and reading a half-filled book.
+  const sources: ResolvedSource[] = [];
+  let finish: (resolution: SourceResolution) => void = () => undefined;
+  const pending = new Promise<SourceResolution>((resolve) => {
+    finish = resolve;
+  });
+  const entry: CacheEntry = {
+    at: Date.now(),
+    resolution: { sources, game: null, providerName: '' },
+    pending,
+  };
+  store.set(streamKey, entry);
+  if (store.size > 32) {
+    const oldest = [...store.entries()].sort((a, b) => a[1].at - b[1].at);
+    for (const [key] of oldest.slice(0, store.size - 32)) store.delete(key);
+  }
 
-  const game = await gameFor(streamKey, !strict);
-  // The name the provider gives the match is asked for whenever the app is
-  // allowed to ask a provider at all - not only when the app's own board
-  // knows the game. It is the one thing that carries the two teams when the
-  // scoreboards do not carry the game: without it, the other providers are
-  // never asked, and a match the scoreboards do not know has only the one
-  // provider's feed to live on.
-  const providerName = strict ? '' : await providerNameFor(streamKey);
+  void buildMatchSources(streamKey, store, entry, nativeOnly).then(
+    (resolution) => {
+      entry.pending = undefined;
+      finish(resolution);
+    },
+    () => {
+      entry.pending = undefined;
+      finish(entry.resolution);
+    },
+  );
+  return pending;
+}
 
-  const resolved: ResolvedSource[] = [];
+/** Resolves the clicked match, including its bounded lazy fallback. */
+export function resolveMatchSources(streamKey: string): Promise<SourceResolution> {
+  return resolveSources(streamKey, false);
+}
+
+/**
+ * Resolves native feeds for board counts without touching AK47. Its cache and
+ * pending work are separate, so a board lookup can never suppress the clicked
+ * match's fallback or pre-populate the fallback catalog.
+ */
+export function resolveNativeMatchSources(streamKey: string): Promise<SourceResolution> {
+  return resolveSources(streamKey, true);
+}
+
+/** Runs native resolution and the lazy fallback under one bounded startup policy. */
+async function buildMatchSources(
+  streamKey: string,
+  store: Map<string, CacheEntry>,
+  entry: CacheEntry,
+  nativeOnly: boolean,
+): Promise<SourceResolution> {
+  const resolved = entry.resolution.sources as ResolvedSource[];
+  const startedAtMs = Date.now();
+  const strict = strictMode();
+  const context = (async () => {
+    const isStrict = await strict;
+    const game = await gameFor(streamKey, !isStrict);
+    const providerName = isStrict || game ? '' : await providerNameFor(streamKey);
+    entry.resolution = { sources: resolved, game, providerName };
+    return { strict: isStrict, game, providerName };
+  })();
+
+  if (nativeOnly) {
+    await buildNativeMatchSources(streamKey, store, entry, await context);
+    entry.at = Date.now();
+    return entry.resolution;
+  }
+
+  const selection = await selectStartupSources<ResolvedSource>({
+    startedAtMs,
+    native: async (onMeasured) => {
+      await buildNativeMatchSources(streamKey, store, entry, await context, onMeasured);
+    },
+    fallback: async (signal) => {
+      if (await strict || signal.aborted) return [];
+      // The clicked event's catalog starts on the 2.5-second timer even when
+      // scoreboard/provider metadata is slow. Event links and media still wait
+      // for exact team matching below.
+      const prepared = prepareAk47LiveCatalog(signal).catch(() => undefined);
+      const { game, providerName } = await context;
+      if (signal.aborted) return [];
+      await prepared;
+      const teams: [string, string] = game
+        ? [game.home?.name ?? '', game.away?.name ?? '']
+        : teamsOfTitle(providerName);
+      const candidates = await resolveAk47LiveCandidates({
+        title: game?.title ?? providerName,
+        teams,
+        startsAt: game?.date ?? 0,
+        state: game?.state,
+        signal,
+      });
+      trace(`${streamKey}: AK47 matched candidates=${candidates.length}`);
+      const measured = await measure(candidates, undefined, signal);
+      trace(`${streamKey}: AK47 playable candidates=${measured.length}`);
+      return measured;
+    },
+  });
+
+  // Do not add another unbounded metadata wait after the selection deadline.
+  // Late context and native measurements still join this cache entry.
+  const { game } = entry.resolution;
+  appendSources(resolved, selection.sources);
+  if (selection.sources.length === 0) {
+    // A completely failed cold start gets a final answer, not a pool of
+    // unmeasured doors producing warmup 503s forever. Late measured native
+    // answers may still join the cache for the user's next explicit retry.
+    entry.resolution = {
+      ...entry.resolution,
+      sources: resolved.filter((source) => !source.unmeasured),
+      detail: game?.state === 'pre' && game.date > Date.now()
+        ? 'the event has not started'
+        : selection.timedOut
+          ? 'no provider delivered playable media before the startup deadline'
+          : 'no provider delivered playable media',
+    };
+  } else {
+    sortSources(resolved);
+  }
+  entry.at = Date.now();
+  return entry.resolution;
+}
+
+/**
+ * Asks every native source about a match and fills the answer in. Late answers
+ * join the same cache but do not restart a feed that is already playing.
+ */
+async function buildNativeMatchSources(
+  streamKey: string,
+  store: Map<string, CacheEntry>,
+  entry: CacheEntry,
+  context: { strict: boolean; game: EspnBoardGame | null; providerName: string },
+  onMeasured?: (source: ResolvedSource) => void,
+): Promise<SourceResolution> {
+  const resolved = entry.resolution.sources as ResolvedSource[];
+  const { strict, game, providerName } = context;
 
   // The carrier's own feed of this game - only when the app is on its own.
   if (strict && game) {
     try {
       const direct = await resolveDirectSources(game.id);
-      for (const source of direct.sources) {
-        const candidate: SourceCandidate = {
-          providerId: 'direct',
-          providerLabel: source.carrierLabel,
-          title: source.title || source.carrierLabel,
-          manifestUrl: source.manifestUrl,
-          referers: source.referers,
-          quality: source.quality,
-          network: source.carrierLabel,
-        };
-        resolved.push({
-          id: sourceId(candidate),
-          candidate,
-          quality: source.quality,
-          latencyMs: source.latencyMs,
-          edgeAgeSeconds: source.edgeAgeSeconds,
-          mediaSequence: source.mediaSequence,
-          score: scoreOf(source.quality, source.edgeAgeSeconds, source.latencyMs),
-        });
-      }
+      const measured = resolvedDirectSources(direct);
+      appendSources(resolved, measured);
+      for (const source of measured) onMeasured?.(source);
     } catch {
       // The carrier could not be reached - there is nothing else to offer.
     }
@@ -500,12 +839,21 @@ export async function resolveMatchSources(streamKey: string): Promise<SourceReso
       ? [game.home?.name ?? '', game.away?.name ?? '']
       : teamsOfTitle(providerName);
     const matches = await providerMatchesForMatch(streamKey, providerName, teams);
-    // The provider that answers first brings the match on; the others are
-    // measured in the background and are added to the same answer when they
-    // answer. The match is playing in the meantime, and the doors behind it
-    // grow while it plays.
-    const providerFeeds = await providerCandidates(matches, (more) => {
-      void addLaterFeeds(streamKey, store, more);
+    // The carrier's own feed of this game: the broadcaster the scoreboard
+    // names is read the same way the app on its own reads it - its pages, its
+    // feed. It is one more door of the match, not a replacement for the
+    // providers, and it is asked while the providers' feeds are measured so
+    // the answer is not a minute later for it. A carrier that puts the game
+    // behind a subscription answers with nothing here, and the providers'
+    // feeds stand as they are.
+    const carriers = game
+      ? resolveDirectSources(game.id).catch(() => null)
+      : Promise.resolve(null);
+    const freeChannels = candidatesFor(game, streamKey, providerName).catch(() => []);
+    // STRMfree is preferred when it carries the match. The other providers
+    // resolve in parallel and are added as failover when they answer.
+    const providerFeeds = await providerCandidates(matches, game?.networks ?? [], (more) => {
+      void addLaterFeeds(streamKey, store, more, game?.networks ?? []);
     });
     trace(
       `${streamKey}: strict=${strict} provider=${providerName || '(none)'} matches=${
@@ -513,14 +861,32 @@ export async function resolveMatchSources(streamKey: string): Promise<SourceReso
       } [${matches.map((match) => match.api.id).join(',')}] candidates=${providerFeeds.length}`,
     );
     if (providerFeeds.length > 0) {
-      resolved.push(...(await measure(providerFeeds.slice(0, MAX_PROBES))));
+      // Every feed the providers publish is measured or kept - none of them
+      // is thrown away before it has had its chance to answer.
+      appendSources(resolved, await measure(providerFeeds, onMeasured));
     }
 
-    // The free channels of the network that carries it.
-    const candidates = await candidatesFor(game, streamKey, providerName);
-    if (candidates.length > 0) {
-      const measured = await measure(candidates.slice(0, MAX_PROBES));
-      resolved.push(...measured);
+    // Direct carriers and free channels are failover. A playable STRMfree
+    // answer is returned immediately; those slower lookups join the same
+    // answer when they finish instead of holding the primary picture back.
+    const directBackup = carriers.then((direct) => {
+      const measured = resolvedDirectSources(direct);
+      mergeLaterSources(streamKey, store, measured);
+      for (const source of measured) onMeasured?.(source);
+      if (direct && direct.sources.length > 0) {
+        trace(`${streamKey}: carrier ${direct.sources[0]?.carrierLabel} answered with ${direct.sources.length} feed(s)`);
+      }
+    });
+    const freeBackup = freeChannels.then(async (candidates) => {
+      mergeLaterSources(streamKey, store, await measure(candidates, onMeasured));
+    });
+    const backups = Promise.all([directBackup, freeBackup]).then(() => undefined);
+    if (resolved.some((source) => !source.unmeasured)) {
+      void backups;
+    } else {
+      // With no playable provider feed, the backups are the way in and are
+      // worth waiting for rather than returning an empty server pool.
+      await backups;
     }
   }
 
@@ -528,14 +894,9 @@ export async function resolveMatchSources(streamKey: string): Promise<SourceReso
   // that measure the same does not wobble from one poll to the next.
   sortSources(resolved);
 
-  const resolution: SourceResolution = { sources: resolved, game, providerName };
-  const entry: CacheEntry = { at: Date.now(), resolution };
-  store.set(streamKey, entry);
-  if (store.size > 32) {
-    const oldest = [...store.entries()].sort((a, b) => a[1].at - b[1].at);
-    for (const [key] of oldest.slice(0, store.size - 32)) store.delete(key);
-  }
-  return resolution;
+  // The answer is newer now: the feeds that came with it are newer too.
+  entry.at = Date.now();
+  return entry.resolution;
 }
 
 /**

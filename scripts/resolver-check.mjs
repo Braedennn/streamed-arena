@@ -24,7 +24,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import Module from 'node:module';
 
@@ -55,11 +55,13 @@ writeFileSync(
         declaration: false,
         incremental: false,
         isolatedModules: false,
+        downlevelIteration: true,
         jsx: 'preserve',
-        lib: ['es2022', 'dom'],
+        lib: ['es2022', 'dom', 'dom.iterable'],
       },
       files: [
         join(ROOT, 'lib', 'server', 'streamfree.ts'),
+        join(ROOT, 'lib', 'server', 'sources', 'providers', 'index.ts'),
         join(ROOT, 'lib', 'server', 'provider.ts'),
         join(ROOT, 'lib', 'server', 'espn-watch.ts'),
         join(ROOT, 'lib', 'sources.ts'),
@@ -87,14 +89,23 @@ const resolveFilename = Module._resolveFilename;
 Module._resolveFilename = function patched(request, ...rest) {
   const target = request.startsWith('@/')
     ? join(OUT, request.slice(2).replace(/\.ts$/, '.js'))
-    : request;
+    : !request.startsWith('.') && !isAbsolute(request) && !Module.isBuiltin(request)
+      ? join(ROOT, 'node_modules', request)
+      : request;
   return resolveFilename.call(this, target, ...rest);
 };
 
 const compiled = join(OUT, 'lib', 'server', 'streamfree.js');
 const { buildCandidates, renditionsForSlot, looksLikeMedia } = await import(pathToFileURL(compiled).href);
+const { unwrapMedia } = await import(pathToFileURL(join(OUT, 'lib', 'server', 'media', 'format.js')).href);
 const { sourceUrls } = await import(pathToFileURL(join(OUT, 'lib', 'sources.js')).href);
 const { directMediaUrl } = await import(pathToFileURL(join(OUT, 'lib', 'server', 'provider.js')).href);
+const {
+  PROVIDER_APIS,
+  providerFeedsFor,
+  providerMatchesForMatch,
+} = await import(pathToFileURL(join(OUT, 'lib', 'server', 'sources', 'providers', 'index.js')).href);
+const { shouldBlockSegment } = await import(pathToFileURL(join(ROOT, 'electron', 'embed-resolver.cjs')).href);
 const { isBlockedFeed, BLOCKED_LEAGUES } = await import(
   pathToFileURL(join(OUT, 'lib', 'broadcasters.js')).href
 );
@@ -113,6 +124,111 @@ check(
 check('a mixed list is read', sourceUrls([urlA, { quality: 'SD', url: urlB }]).length === 2);
 check('junk is ignored', sourceUrls([null, 3, {}, { quality: 'FHD' }]).length === 0, JSON.stringify(sourceUrls([null, 3, {}, { quality: 'FHD' }])));
 check('a missing list is empty', sourceUrls(undefined).length === 0);
+
+// --- an empty primary falls through to its backups --------------------------
+// ESPN-linked rows can have a STRMfree event whose source list is empty while
+// PPV is already serving the same game. The backup match must be in the first
+// answer, not deferred until after an empty pool has been shown.
+process.env.ARENA_SCRAPERS_ONLY = '0';
+process.env.ARENA_STRICT_DIRECT = '0';
+const providerEvent = (id) => ({
+  id,
+  title: 'Mississippi State Bulldogs at Ole Miss Rebels',
+  sport: 'football',
+  league: 'College Football',
+  network: 'ABC',
+  startsAt: 1,
+  endsAt: 2,
+  live: true,
+  teams: ['Mississippi State Bulldogs', 'Ole Miss Rebels'],
+});
+const originals = PROVIDER_APIS.map((api) => ({ api, events: api.events, feeds: api.feeds }));
+for (const { api } of originals) {
+  api.events = async () => [];
+  api.feeds = async () => [];
+}
+const primaryApi = PROVIDER_APIS.find((api) => api.id === 'strmfree');
+const backupApi = PROVIDER_APIS.find((api) => api.id === 'ppv');
+const mirrorApi = PROVIDER_APIS.find((api) => api.id === 'daddylive');
+primaryApi.events = async () => [providerEvent('primary-game')];
+primaryApi.feeds = async () => [];
+mirrorApi.events = async () => [providerEvent('mirror-game')];
+mirrorApi.feeds = async () => [{
+  eventId: 'mirror-game',
+  quality: 'HD',
+  title: 'An unanswered mirror door',
+  manifestUrl: 'https://media.example.test/mirror/index.m3u8',
+  playerUrl: null,
+  referers: [],
+}];
+backupApi.events = async () => {
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  return [providerEvent('backup-game')];
+};
+backupApi.feeds = async () => {
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  return [{
+    eventId: 'backup-game',
+    quality: '1080p',
+    title: 'Mississippi State Bulldogs at Ole Miss Rebels',
+    manifestUrl: 'https://media.example.test/backup/index.m3u8',
+    playerUrl: null,
+    referers: [],
+  }];
+};
+const fallbackMatches = await providerMatchesForMatch(
+  'espn-game',
+  'Mississippi State Bulldogs at Ole Miss Rebels',
+  ['Mississippi State Bulldogs', 'Ole Miss Rebels'],
+);
+check(
+  'an empty primary does not exclude the backup match',
+  fallbackMatches.some((match) => match.api.id === 'strmfree') &&
+    fallbackMatches.some((match) => match.api.id === 'ppv'),
+  fallbackMatches.map((match) => match.api.id).join(', '),
+);
+const fallbackFeeds = await providerFeedsFor(fallbackMatches);
+check(
+  'the backup feed is returned when the primary source list is empty',
+  fallbackFeeds.length === 2 && fallbackFeeds.some((feed) => feed.providerId === 'daddylive') &&
+    fallbackFeeds.some((feed) => feed.providerId === 'ppv' &&
+      feed.feed.manifestUrl === 'https://media.example.test/backup/index.m3u8'),
+  JSON.stringify(fallbackFeeds),
+);
+for (const { api, events, feeds } of originals) {
+  api.events = events;
+  api.feeds = feeds;
+}
+
+// --- only hidden resolver playback is suppressed ----------------------------
+// net.request has no webContentsId. Cancelling its .ts requests as if they
+// came from a hidden page makes every resolved PPV segment fail.
+const resolverWindowIds = new Set([41]);
+check(
+  'a resolver-owned media request is allowed',
+  !shouldBlockSegment(
+    { url: 'https://bharat.indianservers.st/m/video.ts', resourceType: 'xhr' },
+    resolverWindowIds,
+  ),
+);
+check(
+  'a hidden resolver page has duplicate media suppressed',
+  shouldBlockSegment(
+    { webContentsId: 41, url: 'https://bharat.indianservers.st/m/video.ts', resourceType: 'media' },
+    resolverWindowIds,
+  ),
+);
+check(
+  'another window keeps its own media requests',
+  !shouldBlockSegment(
+    { webContentsId: 42, url: 'https://bharat.indianservers.st/m/video.ts', resourceType: 'media' },
+    resolverWindowIds,
+  ) &&
+    !shouldBlockSegment(
+      { webContentsId: 41, url: 'https://bharat.indianservers.st/live/index.m3u8', resourceType: 'xhr' },
+      resolverWindowIds,
+    ),
+);
 
 // --- fixtures -------------------------------------------------------------
 // The pages of a match that publishes a 4K page for the same slot, exactly
@@ -162,12 +278,50 @@ check(
   cdn1080?.manifestUrl ?? '',
 );
 
+// The current embed signs the playlist and both segment kinds separately.
+// Without these fields the playlist answers but every media segment is 403.
+const signedPage = page(`${KEY}1080p`, '1080p', '', true, 'signed');
+signedPage.tokens = {
+  [`${KEY}1080p`]: {
+    _t: 'playlist-token',
+    _ta: 'audio-token',
+    _e: 1793359464,
+    _s: 'segment-signature',
+    _sa: 'audio-signature',
+  },
+};
+const signedUrl = buildCandidates(KEY, [signedPage], [signedPage.url], true)[0]?.manifestUrl ?? '';
+check(
+  'current segment signatures are carried into the playlist URL',
+  ['_t=playlist-token', '_ta=audio-token', '_s=segment-signature', '_sa=audio-signature']
+    .every((part) => signedUrl.includes(part)),
+  signedUrl,
+);
+check('the current token never emits an undefined legacy nonce', !signedUrl.includes('_n=undefined'), signedUrl);
+
+// Current maps contain every variant, each with its own token. A backup page
+// must use its own full-variant entry rather than the map's base-feed token.
+const signedBackup = page(`${KEY}1080p2`, '1080p', '2', true, 'backup');
+signedBackup.tokens = {
+  [`${KEY}1080p`]: { _t: 'base-token', _e: 1793359464 },
+  [`${KEY}1080p2`]: { _t: 'backup-token', _e: 1793359464 },
+};
+const backupExternal = buildCandidates(KEY, [signedBackup], [signedBackup.url], true)
+  .find((candidate) => candidate.backend === 'externalcdn');
+check(
+  'the advertised external CDN is probed with the exact variant token',
+  Boolean(backupExternal?.manifestUrl.includes(`/live-externalcdn/${KEY}1080p2/`)) &&
+    Boolean(backupExternal?.manifestUrl.includes('_t=backup-token')) &&
+    !backupExternal?.manifestUrl.includes('_t=base-token'),
+  backupExternal?.manifestUrl ?? '',
+);
+
 // 3. A published page that is not live is not probed - its media is not up.
 const onlyFhd = buildCandidates(KEY, [slot1_1080, slot2_1080], [slot1_1080.url], true);
 const onlyFhdIds = onlyFhd.map((candidate) => `${candidate.slot}-${candidate.quality}-${candidate.backend}`);
 check(
   'only the live page of a slot is probed',
-  onlyFhdIds.length === 3 && onlyFhdIds.every((id) => id.startsWith('1-1080p-')),
+  onlyFhdIds.length === 4 && onlyFhdIds.every((id) => id.startsWith('1-1080p-')),
   onlyFhdIds.join(', '),
 );
 
@@ -177,7 +331,7 @@ const bothIds = bothLive.map((candidate) => `${candidate.slot}-${candidate.quali
 check('two live slots still have no duplicates', new Set(bothIds).size === bothIds.length, bothIds.join(', '));
 check(
   'the second slot is probed once it is live',
-  bothIds.filter((id) => id.startsWith('2-')).length === 3,
+  bothIds.filter((id) => id.startsWith('2-')).length === 4,
   bothIds.join(', '),
 );
 
@@ -219,7 +373,7 @@ check(
 );
 check(
   'the published slot is probed once per mirror',
-  notStartedIds.filter((id) => id.startsWith('1-1080p-')).length === 3,
+  notStartedIds.filter((id) => id.startsWith('1-1080p-')).length === 4,
   notStartedIds.join(', '),
 );
 check(
@@ -289,6 +443,32 @@ check('an image is not recognised as media', !looksLikeMedia(png));
 check('fMP4 is recognised as media', looksLikeMedia(fmp4));
 check('a too-short answer is not media', !looksLikeMedia(Buffer.from([0x47])));
 check('an empty answer is not media', !looksLikeMedia(Buffer.alloc(0)));
+
+const pngTsHeader = Buffer.alloc(64);
+pngTsHeader.writeUInt32BE(0x89504e47, 0);
+pngTsHeader.writeUInt32BE(0x0d0a1a0a, 4);
+pngTsHeader.writeUInt32BE(13, 8);
+pngTsHeader.write('IHDR', 12, 'latin1');
+pngTsHeader.writeUInt32BE(11, 33);
+pngTsHeader.write('IDAT', 37, 'latin1');
+pngTsHeader.writeUInt32BE(mpegTs.length, 56);
+pngTsHeader.write('tsDa', 60, 'latin1');
+const pngTs = Buffer.concat([pngTsHeader, mpegTs, Buffer.alloc(4)]);
+check('PNG-carried MPEG-TS is recognised from a short probe', looksLikeMedia(pngTs.subarray(0, 376)));
+check('the PNG container is removed without changing the transport stream', unwrapMedia(pngTs).equals(mpegTs));
+
+// The current browser-door player uses a VP8L chunk instead of EXIF: thirteen
+// bytes of image header, then transport packets for the rest of the chunk.
+const vp8lPayload = Buffer.concat([Buffer.alloc(13), mpegTs]);
+const webpHeader = Buffer.alloc(20);
+webpHeader.write('RIFF', 0, 'latin1');
+webpHeader.writeUInt32LE(vp8lPayload.length + 12, 4);
+webpHeader.write('WEBP', 8, 'latin1');
+webpHeader.write('VP8L', 12, 'latin1');
+webpHeader.writeUInt32LE(vp8lPayload.length, 16);
+const webpTs = Buffer.concat([webpHeader, vp8lPayload]);
+check('VP8L-carried MPEG-TS is recognised from a short probe', looksLikeMedia(webpTs));
+check('the VP8L image header is removed without changing the transport stream', unwrapMedia(webpTs).equals(mpegTs));
 
 // --- where the media may be fetched from ------------------------------------
 // The main site and the mirror hand their media to the browser: they answer

@@ -12,7 +12,13 @@
 
 const CHOICES_KEY = '__arena_service_choice__';
 
-/** The choice that means "the app decides". */
+/**
+ * The choice that means "the app decides".
+ *
+ * The app's own way is this: a STRMfree door that answered comes first.
+ * The mirror's schedule, the PPV pages and the broadcaster's own pages stay
+ * behind it, ready when every STRMfree door stops playing.
+ */
 export const AUTO = 'auto';
 
 function choices(): Map<string, string> {

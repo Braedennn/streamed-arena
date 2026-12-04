@@ -24,9 +24,10 @@
 
 import { upstreamBuffer, upstreamText } from '@/lib/server/upstream';
 import {
-  bestVariant,
   parsePlaylist,
   parseVariants,
+  qualityOf,
+  rankedVariants,
   withSegmentNames,
   withSequenceBase,
   type HeldSegment,
@@ -39,8 +40,12 @@ import {
   currentUpstream,
   forgetChannel,
   forgetSegments,
+  hasPlayed,
   holdSegment,
   publishableWindow,
+  retainedSegmentNames,
+  STEADY_STATE_RESERVE_SEGMENTS,
+  type ChannelUpstream,
   type MediaChannel,
 } from '@/lib/server/media/channels';
 import { refreshUpstream, rescueMatch, rotateUpstream } from '@/lib/server/media/upstream';
@@ -74,14 +79,13 @@ export function ingestSettings(): IngestSettings {
     // segment every few seconds, and the server wants to know about it
     // before the player asks for it.
     pollMs: numberFromEnv('ARENA_INGEST_POLL_MS', 1_000),
-    // How many segments are fetched ahead of the player. The player sits
-    // about ten segments behind the edge, so the server keeps a reserve in
-    // front of it: a segment that is missing while the player wants it is a
-    // stall.
-    prefetchDepth: numberFromEnv('ARENA_INGEST_PREFETCH', 8),
-    // More than the published window: the reserve keeps the buffer alive
-    // while a single segment is missing.
-    keepSegments: numberFromEnv('ARENA_INGEST_KEEP', 28),
+    // Keep a deep local reserve. These are older segments that already exist
+    // upstream, so they can be fetched in parallel instead of waiting for
+    // them to be produced in real time.
+    prefetchDepth: numberFromEnv('ARENA_INGEST_PREFETCH', STEADY_STATE_RESERVE_SEGMENTS),
+    // More than the published window: playback stays seventy-five seconds
+    // behind without being forced forward when the upstream has a bad patch.
+    keepSegments: numberFromEnv('ARENA_INGEST_KEEP', 48),
     idleTtlMs: numberFromEnv('ARENA_INGEST_IDLE_TTL_MS', 3 * 60_000),
     concurrency: numberFromEnv('ARENA_INGEST_CONCURRENCY', 3),
   };
@@ -139,13 +143,21 @@ const DOOR_PAUSE_MS = 350;
 async function readManifest(
   manifestUrl: string,
   referers: readonly string[],
+  upstream?: ChannelUpstream,
 ): Promise<{ body: string; url: string } | null> {
+  // A door that is still a page has no address to read: the page is what
+  // hands the playlist out, and the app opens it first.
+  if (!manifestUrl) return null;
   for (const referer of referers) {
-    const headers: Record<string, string> = { accept: ACCEPT };
+    const headers: Record<string, string> = { accept: ACCEPT, ...upstream?.requestHeaders };
     if (referer) headers.referer = referer;
     for (let attempt = 1; attempt <= DOOR_ATTEMPTS; attempt += 1) {
       try {
-        const response = await upstreamText(manifestUrl, { headers, timeoutMs: MANIFEST_TIMEOUT_MS });
+        const response = await upstreamText(manifestUrl, {
+          headers,
+          timeoutMs: MANIFEST_TIMEOUT_MS,
+          guardExternal: upstream?.guardExternal,
+        });
         if (response.status >= 200 && response.status < 300) {
           // The address a playlist is read from is not always the address
           // that was asked for: the browser reads it from the door's own
@@ -174,13 +186,21 @@ async function fetchSegment(
   channel: MediaChannel,
   segment: PlaylistSegment,
   referer: string,
+  upstream: ChannelUpstream | undefined,
+  signal: AbortSignal,
+  shouldWrite: () => boolean,
 ): Promise<HeldSegment | null> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...upstream?.requestHeaders };
   if (referer) headers.referer = referer;
   try {
     const response = await upstreamBuffer(segment.uri, {
       headers,
       timeoutMs: SEGMENT_TIMEOUT_MS,
+      guardExternal: upstream?.guardExternal,
+      signal,
+      // A slow segment must not occupy a worker for another whole timeout.
+      // The next playlist cycle can retry it without blocking live discovery.
+      retries: 0,
     });
     if (response.status < 200 || response.status >= 300) {
       debugSegment(channel, segment, `the segment answered ${response.status}`);
@@ -207,7 +227,7 @@ async function fetchSegment(
       );
       return null;
     }
-    await writeSegment(channel.id, segment.name, media);
+    await writeSegment(channel.id, segment.name, media, shouldWrite);
     return {
       name: segment.name,
       sequence: segment.sequence,
@@ -218,7 +238,9 @@ async function fetchSegment(
       bytes: media.length,
     };
   } catch (error) {
-    debugSegment(channel, segment, `the segment could not be fetched: ${errorMessage(error)}`);
+    if (!signal.aborted) {
+      debugSegment(channel, segment, `the segment could not be fetched: ${errorMessage(error)}`);
+    }
     return null;
   }
 }
@@ -226,7 +248,14 @@ async function fetchSegment(
 /** Says what went wrong with a segment, when the app is asked to be loud. */
 function debugSegment(channel: MediaChannel, segment: PlaylistSegment, message: string): void {
   if (process.env.ARENA_MEDIA_DEBUG !== '1') return;
-  console.log(`[personal-server] ${channel.id}: ${message} - ${segment.uri.slice(0, 120)}`);
+  let address = '(invalid address)';
+  try {
+    const url = new URL(segment.uri);
+    address = `${url.origin}${url.pathname}`;
+  } catch {
+    // The diagnostic deliberately excludes the query and fragment.
+  }
+  console.log(`[personal-server] ${channel.id}: ${message} - ${address}`);
 }
 
 /** Says what the upstream turned out to be, when the app is asked to be loud. */
@@ -240,14 +269,22 @@ async function fetchInit(
   channel: MediaChannel,
   uri: string,
   referer: string,
+  upstream: ChannelUpstream | undefined,
+  signal: AbortSignal,
+  shouldWrite: () => boolean,
 ): Promise<string | null> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...upstream?.requestHeaders };
   if (referer) headers.referer = referer;
   try {
-    const response = await upstreamBuffer(uri, { headers, timeoutMs: SEGMENT_TIMEOUT_MS });
+    const response = await upstreamBuffer(uri, {
+      headers,
+      timeoutMs: SEGMENT_TIMEOUT_MS,
+      guardExternal: upstream?.guardExternal,
+      signal,
+    });
     if (response.status < 200 || response.status >= 300) return null;
     const name = 'init';
-    await writeSegment(channel.id, name, response.body);
+    await writeSegment(channel.id, name, response.body, shouldWrite);
     return name;
   } catch {
     return null;
@@ -259,95 +296,282 @@ async function fetchKey(
   channel: MediaChannel,
   uri: string,
   referer: string,
+  upstream: ChannelUpstream | undefined,
+  signal: AbortSignal,
+  shouldWrite: () => boolean,
 ): Promise<string | null> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...upstream?.requestHeaders };
   if (referer) headers.referer = referer;
   try {
-    const response = await upstreamBuffer(uri, { headers, timeoutMs: SEGMENT_TIMEOUT_MS });
+    const response = await upstreamBuffer(uri, {
+      headers,
+      timeoutMs: SEGMENT_TIMEOUT_MS,
+      guardExternal: upstream?.guardExternal,
+      signal,
+    });
     if (response.status < 200 || response.status >= 300) return null;
     const name = 'key';
-    await writeSegment(channel.id, name, response.body);
+    await writeSegment(channel.id, name, response.body, shouldWrite);
     return name;
   } catch {
     return null;
   }
 }
 
-/** Runs a few tasks at a time, in order. */
-async function withLimit<T>(
-  items: readonly T[],
-  limit: number,
-  worker: (item: T) => Promise<void>,
-): Promise<void> {
-  let cursor = 0;
-  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (cursor < items.length) {
-      const index = cursor++;
-      const item = items[index] as T;
-      try {
-        await worker(item);
-      } catch {
-        // A failed fetch is not fatal - the next cycle tries again.
-      }
+/** True while an asynchronous ingest still belongs to the door being read. */
+function readingCurrent(
+  channel: MediaChannel,
+  serverId: string,
+  generation: number,
+  downloads?: DownloadState,
+): boolean {
+  return !downloads?.cancelled &&
+    channel.generation === generation &&
+    currentUpstream(channel)?.serverId === serverId;
+}
+
+interface SegmentDownload {
+  readonly segment: PlaylistSegment;
+  readonly referer: string;
+  readonly upstream: ChannelUpstream;
+  readonly serverId: string;
+  readonly generation: number;
+}
+
+interface DownloadState {
+  readonly owner: MediaChannel;
+  readonly queue: SegmentDownload[];
+  readonly pending: Set<string>;
+  readonly controller: AbortController;
+  active: number;
+  cancelled: boolean;
+}
+
+const DOWNLOADS_KEY = '__arena_personal_segment_downloads__';
+
+function downloadStates(): Map<string, DownloadState> {
+  const store = globalThis as unknown as Record<string, unknown>;
+  let states = store[DOWNLOADS_KEY] as Map<string, DownloadState> | undefined;
+  if (!(states instanceof Map)) {
+    states = new Map<string, DownloadState>();
+    store[DOWNLOADS_KEY] = states;
+  }
+  return states;
+}
+
+function cancelDownloadState(state: DownloadState): void {
+  state.cancelled = true;
+  state.controller.abort();
+  state.queue.length = 0;
+  state.pending.clear();
+}
+
+function invalidateDownloads(channelId: string): void {
+  const states = downloadStates();
+  const state = states.get(channelId);
+  if (state) cancelDownloadState(state);
+  states.delete(channelId);
+}
+
+function downloadState(channel: MediaChannel): DownloadState {
+  const states = downloadStates();
+  let state = states.get(channel.id);
+  if (!state || state.owner !== channel || state.cancelled) {
+    if (state) cancelDownloadState(state);
+    state = {
+      owner: channel,
+      queue: [],
+      pending: new Set<string>(),
+      controller: new AbortController(),
+      active: 0,
+      cancelled: false,
+    };
+    states.set(channel.id, state);
+  }
+  return state;
+}
+
+/**
+ * Runs downloads independently of playlist reads. A stalled old fragment can
+ * occupy its own worker, but it cannot stop new segments being discovered,
+ * downloaded, published, or used by stall recovery.
+ */
+function pumpDownloads(channel: MediaChannel, state: DownloadState): void {
+  if (state.cancelled) return;
+  const settings = ingestSettings();
+  while (!state.cancelled && state.active < settings.concurrency && state.queue.length > 0) {
+    const task = state.queue.shift();
+    if (!task) break;
+    const { segment, referer, upstream, serverId, generation } = task;
+    if (
+      state.cancelled ||
+      !readingCurrent(channel, serverId, generation, state) ||
+      channel.segments.has(segment.name) ||
+      segment.sequence < channel.publishFloor
+    ) {
+      state.pending.delete(segment.name);
+      continue;
     }
-  });
-  await Promise.all(runners);
+
+    state.active += 1;
+    void fetchSegment(
+      channel,
+      segment,
+      referer,
+      upstream,
+      state.controller.signal,
+      () => !state.cancelled && readingCurrent(channel, serverId, generation, state),
+    )
+      .then((held) => {
+        if (
+          held &&
+          !state.cancelled &&
+          held.sequence >= channel.publishFloor &&
+          readingCurrent(channel, serverId, generation, state)
+        ) {
+          holdSegment(channel, held);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        state.active -= 1;
+        state.pending.delete(segment.name);
+        pumpDownloads(channel, state);
+      });
+  }
+}
+
+/** Queues each announced fragment once and lets the playlist loop continue. */
+function queueDownloads(
+  channel: MediaChannel,
+  missing: readonly PlaylistSegment[],
+  referer: string,
+  upstream: ChannelUpstream,
+  serverId: string,
+  generation: number,
+  state: DownloadState,
+): void {
+  if (state.cancelled) return;
+  const priority: SegmentDownload[] = [];
+  // During cold start the oldest contiguous prefix opens the player and the
+  // rest of the reserve follows it. Once playing, the newest few fragments
+  // preempt backfill so an old slow download cannot starve the live edge.
+  const priorityFloor = (missing.at(-1)?.sequence ?? 0) - ingestSettings().concurrency + 1;
+  for (const segment of missing) {
+    if (state.pending.has(segment.name) || channel.segments.has(segment.name)) continue;
+    if (segment.sequence < channel.publishFloor) continue;
+    const task = { segment, referer, upstream, serverId, generation };
+    state.pending.add(segment.name);
+    if (channel.nextPublishSequence > 0 && segment.sequence >= priorityFloor) priority.push(task);
+    else state.queue.push(task);
+  }
+  state.queue.unshift(...priority);
+  pumpDownloads(channel, state);
 }
 
 /**
  * One cycle: read the upstream playlist, fetch what is new, publish what is
  * held.
  */
-export async function ingestOnce(channel: MediaChannel): Promise<void> {
+export async function ingestOnce(
+  channel: MediaChannel,
+  downloads: DownloadState = downloadState(channel),
+): Promise<void> {
+  if (downloads.cancelled) return;
   const settings = ingestSettings();
 
   // The door the channel is reading. The doors that are known to be dead are
   // skipped: the app remembers them, so it does not spend the time of asking
   // a door that stopped answering while another one is still there.
+  const attemptedGeneration = channel.generation;
   let upstream = currentUpstream(channel);
   if (!upstream) {
     // Every door the app knew is dead. The match is looked up again - the
     // providers are asked for their feeds, the pages are opened again - and
     // the addresses that are fresh now are given to the channel.
-    upstream = await rescueMatch(channel);
+    upstream = await rescueMatch(
+      channel,
+      () => !downloads.cancelled && channel.generation === attemptedGeneration && !currentUpstream(channel),
+    );
+    if (downloads.cancelled) return;
     if (!upstream) {
-      channel.state = 'error';
+      // Another pass may have recovered this channel while the lookup was in
+      // flight. Its newer door and state belong to that pass, not this one.
+      if (currentUpstream(channel) || channel.generation !== attemptedGeneration) return;
+      // No door answered and the lookup found nothing - yet. The hunt goes
+      // on: the lookup runs again on the next cycles, and the channel is a
+      // channel that is warming, not one that has given up.
+      channel.state = 'warming';
       channel.lastError = 'no feed to read';
       return;
     }
   }
 
+  // A stopped loop can finish its network answer after a replacement loop has
+  // moved the channel on. That answer belongs to the old door, not to the
+  // generation that happens to be current when it arrives.
+  const generation = channel.generation;
+  const serverId = upstream.serverId;
+
   const started = Date.now();
   // The channel follows the feed it is reading: the name and the quality in
   // the server list move with it when the app moves to another door.
-  if (upstream.quality) channel.quality = upstream.quality;
+  // Once a rendition is open, its measured resolution is the truth. Do not
+  // replace it with the provider's generic "HD" label on every poll.
+  if (upstream.quality && !channel.mediaUri) channel.quality = upstream.quality;
   if (upstream.providerLabel) channel.sourceLabel = upstream.providerLabel;
   if (upstream.label) channel.feedLabel = upstream.label;
 
   // The quality that was opened last time is read directly: the list of
   // qualities does not change from one cycle to the next.
   let manifest = channel.mediaUri
-    ? await readManifest(channel.mediaUri, upstream.referers)
+    ? await readManifest(channel.mediaUri, upstream.referers, upstream)
     : null;
+  if (!readingCurrent(channel, serverId, generation, downloads)) return;
   if (!manifest) {
     channel.mediaUri = null;
-    manifest = await readManifest(upstream.manifestUrl, upstream.referers);
+    if (upstream.quality) channel.quality = upstream.quality;
+    manifest = await readManifest(upstream.manifestUrl, upstream.referers, upstream);
   }
+  if (!readingCurrent(channel, serverId, generation, downloads)) return;
+
   if (!manifest) {
     channel.failures += 1;
     channel.lastError = 'the upstream did not answer';
     // A rotating token is the usual reason: ask for a fresh URL before
     // blaming the feed.
-    if (channel.failures >= 3) {
-      const refreshed = await refreshUpstream(channel, upstream);
-      if (refreshed) {
+    //
+    // A door that is still a page is asked to be opened: the app has the
+    // page, not the playlist behind it, and the page is what hands the
+    // playlist out. The match may not have started yet - the provider's page
+    // says so until it does - so the door is kept and opened again.
+    //
+    // A door that has not played yet is not given three chances, though: the
+    // match has other doors, and the one that is playing is the one that
+    // matters. A door that *has* played is given a few tries and then a fresh
+    // address - a feed that dies in the middle of a game is a cut, not the
+    // end of the game.
+    const played = hasPlayed(channel);
+    const unresolved = !upstream.manifestUrl;
+    if (unresolved || !played || channel.failures >= 3) {
+      const refreshed = await refreshUpstream(
+        channel,
+        upstream,
+        () => readingCurrent(channel, serverId, generation, downloads),
+      );
+      if (downloads.cancelled) return;
+      if (refreshed && refreshed.manifestUrl) {
         channel.failures = 0;
-      } else if (!rotateUpstream(channel)) {
-        // Nothing left to try: the match is looked up again on the next
-        // cycle, and the doors that are fresh then are the ones it finds.
-        channel.state = 'error';
       } else {
-        channel.failures = 0;
+        if (!readingCurrent(channel, serverId, generation, downloads)) return;
+        if (!rotateUpstream(channel)) {
+          // A cooldown leaves the current door in place. Only a channel with
+          // no usable door is warming; a throttled recovery must not make a
+          // playing channel look as though it has started over.
+          if (!currentUpstream(channel)) channel.state = 'warming';
+        } else {
+          channel.failures = 0;
+        }
       }
     }
     return;
@@ -361,21 +585,33 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
 
   let parsed = parsePlaylist(manifest.body, manifest.url);
 
-  // A master playlist is a list of qualities, not a stream. The app opens
-  // the best one and hosts that - and remembers it, so the list is read once
-  // and not on every cycle.
+  // A master playlist is a list of qualities, not a stream. Open the
+  // sharpest one that answers and remember it, so the list is read once and
+  // not on every cycle. If the top rendition is broken, the next one is a
+  // fallback - not a reason to leave the match warming forever.
   if (parsed.isMaster) {
-    const variant = bestVariant(parseVariants(manifest.body, manifest.url));
-    if (variant) {
-      const opened = await readManifest(variant.uri, upstream.referers);
-      if (!opened) {
-        channel.state = 'error';
-        channel.lastError = 'the quality did not answer';
-        return;
-      }
+    const variants = rankedVariants(parseVariants(manifest.body, manifest.url));
+    let selected = false;
+    for (const variant of variants.slice(0, 3)) {
+      const opened = await readManifest(variant.uri, upstream.referers, upstream);
+      if (!readingCurrent(channel, serverId, generation, downloads)) return;
+      if (!opened) continue;
+      const openedParsed = parsePlaylist(opened.body, opened.url);
+      if (openedParsed.isMaster || openedParsed.segments.length === 0) continue;
+
       channel.mediaUri = variant.uri;
+      const measuredQuality = qualityOf(variant.resolution, variant.bandwidth);
+      if (measuredQuality !== 'auto') channel.quality = measuredQuality;
       manifest = opened;
-      parsed = parsePlaylist(manifest.body, manifest.url);
+      parsed = openedParsed;
+      selected = true;
+      break;
+    }
+    if (!selected) {
+      channel.mediaUri = null;
+      channel.state = 'warming';
+      channel.lastError = 'no quality of the feed answered';
+      return;
     }
   }
 
@@ -389,7 +625,7 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
    * when the app moves to another feed - not a jump, and not a re-buffer.
    */
   const isNewAddress = channel.baseGeneration !== channel.generation;
-  if (isNewAddress) {
+  if (isNewAddress && parsed.segments.length > 0) {
     channel.sequenceBase = channel.lastAppSequence + 1 - parsed.mediaSequence;
     channel.baseGeneration = channel.generation;
   }
@@ -397,7 +633,7 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
   // The names carry the app's own number and the generation the segments
   // came from: two feeds of one match must never be mistaken for one
   // another, and the same feed with a fresh token is a new address as well.
-  parsed = withSegmentNames(parsed, channel.generation);
+  parsed = withSegmentNames(parsed, generation);
 
   /*
    * The header of the feed.
@@ -426,6 +662,7 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
       channel.keyIv = null;
       channel.publishFloor = -1;
       channel.floorSetAt = 0;
+      channel.publishGapAt = 0;
     }
   }
 
@@ -459,8 +696,14 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
         channel.driftRefreshes += 1;
         channel.mediaUri = null;
         channel.failures = 3; // the refresh path asks for a fresh address
-        await refreshUpstream(channel, upstream);
-        channel.failures = 0;
+        const refreshed = await refreshUpstream(
+          channel,
+          upstream,
+          () => readingCurrent(channel, serverId, generation, downloads),
+        );
+        if (refreshed || readingCurrent(channel, serverId, generation, downloads)) {
+          channel.failures = 0;
+        }
         return;
       }
     }
@@ -484,10 +727,10 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
     channel.lastError = advert;
     channel.failures += 1;
     channel.mediaUri = null;
-    if (rotateUpstream(channel)) {
+    if (rotateUpstream(channel, true)) {
       channel.failures = 0;
     } else {
-      channel.state = 'error';
+      channel.state = 'warming';
     }
     return;
   }
@@ -505,14 +748,30 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
 
   // The initialisation segment and the key are fetched once and then kept.
   if (parsed.initUri && !channel.initName) {
-    const name = await fetchInit(channel, parsed.initUri, referer);
+    const name = await fetchInit(
+      channel,
+      parsed.initUri,
+      referer,
+      upstream,
+      downloads.controller.signal,
+      () => readingCurrent(channel, serverId, generation, downloads),
+    );
+    if (!readingCurrent(channel, serverId, generation, downloads)) return;
     if (name) {
       channel.initName = name;
       channel.initUri = parsed.initUri;
     }
   }
   if (parsed.keyUri && !channel.keyName) {
-    const name = await fetchKey(channel, parsed.keyUri, referer);
+    const name = await fetchKey(
+      channel,
+      parsed.keyUri,
+      referer,
+      upstream,
+      downloads.controller.signal,
+      () => readingCurrent(channel, serverId, generation, downloads),
+    );
+    if (!readingCurrent(channel, serverId, generation, downloads)) return;
     if (name) {
       channel.keyName = name;
       channel.keyUri = parsed.keyUri;
@@ -533,10 +792,7 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
   const missing = wanted.filter((segment) => !channel.segments.has(segment.name));
 
   if (missing.length > 0) {
-    await withLimit(missing, settings.concurrency, async (segment) => {
-      const held = await fetchSegment(channel, segment, referer);
-      if (held) holdSegment(channel, held);
-    });
+    queueDownloads(channel, missing, referer, upstream, serverId, generation, downloads);
   }
 
   /*
@@ -554,9 +810,11 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
     channel.lastError = 'the feed stopped';
     if (rotateUpstream(channel)) {
       channel.failures = 0;
-    } else {
+    } else if (!currentUpstream(channel)) {
       // Nothing left to try: the match is looked up again on the next cycle.
-      channel.state = 'error';
+      // The channel stays a channel that is warming - the hunt goes on, and
+      // a half-time pause is not the end of the game.
+      channel.state = 'warming';
     }
     return;
   }
@@ -582,21 +840,19 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
     channel.edgeAgeSeconds = channel.measuredAgeSeconds;
   }
 
-  channel.state = channel.segments.size >= 2 ? 'ready' : 'warming';
-
-  // Only the newest segments are kept on disk.
-  const kept = channel.order
-    .map((name) => channel.segments.get(name))
-    .filter((segment): segment is HeldSegment => Boolean(segment))
-    .sort((a, b) => b.sequence - a.sequence)
-    .slice(0, settings.keepSegments);
-  const keep = kept.map((segment) => segment.name);
+  // The published identities are protected before old media is pruned. One
+  // sequence has one cache identity: renamed copies cannot consume the
+  // reserve or replace a segment whose app number the player already knows.
+  const published = publishableWindow(channel);
+  const keep = retainedSegmentNames(channel, settings.keepSegments, published);
   forgetSegments(channel, keep);
-  await pruneChannel(channel.id, keep);
+  await pruneChannel(channel.id, () => [...keep, ...channel.order, ...downloads.pending]);
+  if (!readingCurrent(channel, serverId, generation, downloads)) return;
 
   // The floor follows the window the player is shown, so it is fresh even
-  // when nobody is asking for a playlist at the moment.
-  publishableWindow(channel);
+  // when nobody is asking for a playlist at the moment. A couple of held but
+  // non-contiguous fragments are not a ready feed yet.
+  channel.state = published.length > 0 ? 'ready' : 'warming';
 }
 
 const LOOPS_KEY = '__arena_personal_ingest_loops__';
@@ -617,15 +873,21 @@ function loops(): Map<string, Loop> {
 /** Starts fetching a channel, if it is not already fetching. */
 export function ensureIngest(channel: MediaChannel): void {
   if (channel.ingesting) return;
+  // Merely offering a server on the watch page must not spend its warmup
+  // deadline. The bounded attempt starts when media is actually requested.
+  if (!hasPlayed(channel)) channel.createdAt = Date.now();
   channel.ingesting = true;
   const running = loops();
+  const downloads = downloadState(channel);
 
   let stopped = false;
-  const stop = () => {
-    stopped = true;
-    channel.ingesting = false;
+  const loop: Loop = {
+    stop: () => {
+      stopped = true;
+      channel.ingesting = false;
+    },
   };
-  running.set(channel.id, { stop });
+  running.set(channel.id, loop);
 
   void (async () => {
     const settings = ingestSettings();
@@ -657,24 +919,32 @@ export function ensureIngest(channel: MediaChannel): void {
         break;
       }
       try {
-        await ingestOnce(channel);
+        await ingestOnce(channel, downloads);
       } catch (error) {
-        channel.lastError = errorMessage(error);
+        if (!stopped && running.get(channel.id) === loop) {
+          channel.lastError = errorMessage(error);
+        }
       }
       if (stopped) break;
       await sleep(settings.pollMs);
     }
-    channel.ingesting = false;
-    running.delete(channel.id);
+    // A stopped loop can finish after the same channel has been started again.
+    // Only the loop still registered here may clear or cancel its replacement.
+    if (running.get(channel.id) === loop) {
+      channel.ingesting = false;
+      running.delete(channel.id);
+      invalidateDownloads(channel.id);
+    }
   })();
 }
 
-/** Stops fetching a channel. */
+/** Stops fetching a channel and invalidates every download it owns. */
 export function stopIngest(channelId: string): void {
-  const loop = loops().get(channelId);
-  if (!loop) return;
-  loop.stop();
-  loops().delete(channelId);
+  const running = loops();
+  const loop = running.get(channelId);
+  loop?.stop();
+  running.delete(channelId);
+  invalidateDownloads(channelId);
 }
 
 /**

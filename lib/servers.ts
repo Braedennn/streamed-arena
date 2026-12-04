@@ -41,6 +41,7 @@ export interface ServerPool {
   readonly services: readonly ServerService[];
   /** The service the user picked, or "auto" when the app decides. */
   readonly choice: string;
+  readonly detail: string | null;
   readonly isLoading: boolean;
   readonly isError: boolean;
   readonly refresh: () => void;
@@ -54,6 +55,8 @@ export interface ServerService {
   readonly label: string;
   /** How many doors of this service the app found. */
   readonly doors: number;
+  /** A sharper door can be selected explicitly without automatic playback restart. */
+  readonly hdAvailable?: boolean;
 }
 
 /** How many servers the server list shows at most. */
@@ -92,12 +95,14 @@ export function useServerPool(streamKey: string | null, enabled = true): ServerP
         state?: 'ready' | 'waiting' | 'unknown' | 'refused';
         services?: ServerService[];
         choice?: string;
+        detail?: string | null;
       };
       return {
         servers: payload.servers ?? [],
         state: payload.state ?? 'unknown',
         services: payload.services ?? [],
         choice: payload.choice ?? 'auto',
+        detail: payload.detail ?? null,
       };
     },
     enabled: enabled && Boolean(streamKey),
@@ -123,6 +128,9 @@ export function useServerPool(streamKey: string | null, enabled = true): ServerP
   // that service's door of the match first and keeps the other doors behind
   // it. The player keeps its address, so nothing on the screen restarts.
   const refetch = query.refetch;
+  const refresh = React.useCallback(() => {
+    void refetch();
+  }, [refetch]);
   const choose = React.useCallback(
     (service: string) => {
       if (!streamKey) return;
@@ -188,9 +196,10 @@ export function useServerPool(streamKey: string | null, enabled = true): ServerP
     state: query.data?.state ?? 'unknown',
     services: query.data?.services ?? [],
     choice: query.data?.choice ?? 'auto',
+    detail: query.data?.detail ?? null,
     isLoading: query.isPending && Boolean(streamKey),
     isError: query.isError,
-    refresh: () => void query.refetch(),
+    refresh,
     choose,
   };
 }

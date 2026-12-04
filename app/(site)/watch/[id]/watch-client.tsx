@@ -20,7 +20,7 @@ export default function WatchClient({ id: idProp }: { id?: string }) {
   const params = useParams<{ id: string }>();
   const router = useRouter();
   const id = idProp ?? params?.id ?? '';
-  const fixtures = useFixtures();
+  const fixtures = useFixtures(id);
   const sportsQuery = useSportsQuery();
   const refusedQuery = useRefusedKeysQuery();
 

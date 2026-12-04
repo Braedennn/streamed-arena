@@ -19,7 +19,17 @@ import { sameEvent, teamsOfTitle } from './names';
 import type { ProviderApi, ProviderEvent, ProviderFeed } from './types';
 
 /** The provider APIs the app knows. */
-export const PROVIDER_APIS: readonly ProviderApi[] = [daddyliveApi, strmfreeApi, ppvApi];
+export const PROVIDER_APIS: readonly ProviderApi[] = [strmfreeApi, daddyliveApi, ppvApi];
+
+/**
+ * The providers the app asks.
+ *
+ * Android has its own loopback WebView resolver, so PPV remains available as
+ * a 720p-or-better fallback there as well as on desktop.
+ */
+async function askedProviders(): Promise<readonly ProviderApi[]> {
+  return PROVIDER_APIS;
+}
 
 /** A provider's event, with the provider it came from. */
 export interface ProviderMatch {
@@ -53,8 +63,9 @@ export interface ProviderBoardStream {
 
 /** The board of every provider, as the app's board reads it. */
 export async function providerBoardStreams(): Promise<ProviderBoardStream[]> {
+  const apis = await askedProviders();
   const boards = await Promise.all(
-    PROVIDER_APIS.map(async (api) => {
+    apis.map(async (api) => {
       try {
         return await api.events();
       } catch {
@@ -64,7 +75,7 @@ export async function providerBoardStreams(): Promise<ProviderBoardStream[]> {
   );
 
   const streams: ProviderBoardStream[] = [];
-  for (const [index, api] of PROVIDER_APIS.entries()) {
+  for (const [index, api] of apis.entries()) {
     for (const event of boards[index] ?? []) {
       // A channel is not a match. The providers publish the channels of a
       // network beside the games, and the app does not show them: the board
@@ -93,8 +104,9 @@ export async function providerBoardStreams(): Promise<ProviderBoardStream[]> {
 /** The event a provider publishes under one id, when it is one of them. */
 export async function providerMatchById(id: string): Promise<ProviderMatch | null> {
   if (!id) return null;
+  const apis = await askedProviders();
   const boards = await Promise.all(
-    PROVIDER_APIS.map(async (api) => {
+    apis.map(async (api) => {
       try {
         return await api.events();
       } catch {
@@ -103,7 +115,7 @@ export async function providerMatchById(id: string): Promise<ProviderMatch | nul
     }),
   );
 
-  for (const [index, api] of PROVIDER_APIS.entries()) {
+  for (const [index, api] of apis.entries()) {
     for (const event of boards[index] ?? []) {
       if (event.id === id) return { api, event };
     }
@@ -116,8 +128,9 @@ export async function providerMatchesFor(
   title: string,
   teams: readonly [string, string],
 ): Promise<ProviderMatch[]> {
+  const apis = await askedProviders();
   const boards = await Promise.all(
-    PROVIDER_APIS.map(async (api) => {
+    apis.map(async (api) => {
       try {
         return await api.events();
       } catch {
@@ -129,7 +142,7 @@ export async function providerMatchesFor(
   const wanted: [string, string] = teams[0] && teams[1] ? [teams[0], teams[1]] : teamsOfTitle(title);
   const matches: ProviderMatch[] = [];
 
-  for (const [index, api] of PROVIDER_APIS.entries()) {
+  for (const [index, api] of apis.entries()) {
     for (const event of boards[index] ?? []) {
       const eventTeams = event.teams.length === 2 && event.teams[0] && event.teams[1]
         ? event.teams
@@ -151,41 +164,38 @@ export async function providerMatchesFor(
  * by the app's own provider. Either way it is the same match, and the feeds
  * are looked up for the match - not for the board the row came from.
  *
- * A row is a name, not a contract: the provider whose board published the row
- * may have shut its door today while another provider carries the same game.
- * So the provider the row belongs to is asked first - it knows the match by
- * its own id, which is the most certain way to find it - and every other
- * provider that knows the same two teams is asked as well. The feeds are
- * measured afterwards, and the one that plays wins.
+ * Every provider board is read in parallel and matched by id or by the two
+ * teams. All matches are returned together: STRMfree can name a game while
+ * publishing an empty source list, and its backups must already be present
+ * when that happens rather than arriving after an empty pool was returned.
  */
 export async function providerMatchesForMatch(
   streamKey: string,
   title: string,
   teams: readonly [string, string],
 ): Promise<ProviderMatch[]> {
-  const matches: ProviderMatch[] = [];
-  const seen = new Set<string>();
+  const apis = await askedProviders();
+  const wanted: [string, string] = teams[0] && teams[1] ? [teams[0], teams[1]] : teamsOfTitle(title);
 
-  // The row's own provider and the other providers are asked at the same
-  // time: both of them read the boards of every provider, and the answer of
-  // one is not needed to ask the other.
-  const [own, others] = await Promise.all([
-    providerMatchById(streamKey),
-    providerMatchesFor(title, teams),
-  ]);
-  if (own) {
-    matches.push(own);
-    seen.add(`${own.api.id}|${own.event.id}`);
-  }
+  const work = apis.map(async (api): Promise<ProviderMatch | null> => {
+    try {
+      const events = await api.events();
+      const own = events.find((event) => event.id === streamKey);
+      if (own) return { api, event: own };
+      const event = events.find((candidate) => {
+        const eventTeams = candidate.teams.length === 2 && candidate.teams[0] && candidate.teams[1]
+          ? candidate.teams
+          : teamsOfTitle(candidate.title);
+        return sameEvent(wanted, eventTeams);
+      });
+      return event ? { api, event } : null;
+    } catch {
+      return null;
+    }
+  });
 
-  for (const match of others) {
-    const key = `${match.api.id}|${match.event.id}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    matches.push(match);
-  }
-
-  return matches;
+  const matches = await Promise.all(work);
+  return matches.filter((match): match is ProviderMatch => Boolean(match));
 }
 
 /**
@@ -267,14 +277,9 @@ async function feedsOf(match: ProviderMatch): Promise<ProviderFeedCandidate[]> {
 /**
  * The feeds of a match, from every provider that has it.
  *
- * The providers are asked at the same time. Each of them takes its own time
- * to answer - a page to open, a token to mint, a swarm to find - and the
- * match does not start playing until the slowest of them has answered. One
- * after another would make the wait the sum of all of them.
- *
- * The first provider that answers with a feed brings the match on, and the
- * others are handed over when they answer: a match that plays now is worth
- * more than a complete list of feeds a minute later.
+ * Every provider answers in parallel. STRMfree is preferred when it carries
+ * the match; otherwise the first provider with a feed brings the match on.
+ * The remaining answers are handed over as failover when they arrive.
  */
 export async function providerFeedsFor(
   matches: readonly ProviderMatch[],
@@ -282,39 +287,48 @@ export async function providerFeedsFor(
 ): Promise<ProviderFeedCandidate[]> {
   if (matches.length === 0) return [];
 
-  let resolveFirst: (feeds: ProviderFeedCandidate[]) => void = () => undefined;
-  const first = new Promise<ProviderFeedCandidate[]>((resolve) => {
-    resolveFirst = resolve;
+  const work = matches.map((match) => feedsOf(match));
+  const firstAny = new Promise<ProviderFeedCandidate[]>((resolve) => {
+    let waiting = work.length;
+    for (const request of work) {
+      void request.then((feeds) => {
+        waiting -= 1;
+        if (feeds.length > 0) resolve(feeds);
+        else if (waiting === 0) resolve([]);
+      });
+    }
   });
 
-  let waiting = matches.length;
-  const all = Promise.all(
-    matches.map(async (match) => {
-      const feeds = await feedsOf(match);
-      waiting -= 1;
-      if (feeds.length > 0) resolveFirst(feeds);
-      else if (waiting === 0) resolveFirst([]);
-      return feeds;
-    }),
-  );
+  // A match carried by STRMfree waits for that answer rather than letting a
+  // faster scraper make itself primary. The other providers still resolve in
+  // parallel and are added as failover immediately afterwards.
+  const preferred = work.filter((_request, index) => matches[index]?.api.id === 'strmfree');
+  let firstFeeds: ProviderFeedCandidate[];
+  if (preferred.length > 0) {
+    const answers = await Promise.all(preferred);
+    const feeds = answers.flat();
+    // An empty primary is not a reason to let the fastest scraper win. Its
+    // candidates may be pages that never produce media; wait for every backup
+    // and rank the real answers together so a playing PPV feed is not deferred.
+    firstFeeds = feeds.length > 0 ? feeds : (await Promise.all(work)).flat();
+  } else {
+    firstFeeds = await firstAny;
+  }
 
-  const firstFeeds = await first;
   if (onMore) {
-    void all
-      .then((answers) => {
-        const seen = new Set(firstFeeds.map((entry) => `${entry.providerId}|${entry.feed.manifestUrl ?? ''}|${entry.feed.playerUrl ?? ''}`));
+    const seen = new Set(firstFeeds.map((entry) => `${entry.providerId}|${entry.feed.manifestUrl ?? ''}|${entry.feed.playerUrl ?? ''}`));
+    for (const request of work) {
+      void request.then((feeds) => {
         const more: ProviderFeedCandidate[] = [];
-        for (const answer of answers) {
-          for (const entry of answer) {
-            const key = `${entry.providerId}|${entry.feed.manifestUrl ?? ''}|${entry.feed.playerUrl ?? ''}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
-            more.push(entry);
-          }
+        for (const entry of feeds) {
+          const key = `${entry.providerId}|${entry.feed.manifestUrl ?? ''}|${entry.feed.playerUrl ?? ''}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          more.push(entry);
         }
         if (more.length > 0) onMore(more);
-      })
-      .catch(() => undefined);
+      });
+    }
   }
   return firstFeeds;
 }
@@ -339,8 +353,9 @@ export async function refreshProviderFeed(
   eventId: string,
   quality: string,
   embedUrl?: string,
+  currentUrl?: string,
 ): Promise<string | null> {
-  const api = PROVIDER_APIS.find((entry) => entry.id === providerId);
+  const api = (await askedProviders()).find((entry) => entry.id === providerId);
   if (!api || !eventId) return null;
 
   let events: ProviderEvent[] = [];
@@ -361,7 +376,11 @@ export async function refreshProviderFeed(
     // provider that publishes a match in several qualities publishes a page
     // for each of them, and the app has no reason to open the others.
     const published = await api.feeds(event);
-    const wanted = embedUrl ? published.filter((feed) => feed.playerUrl === embedUrl) : [];
+    const wanted = embedUrl
+      ? published.filter(
+          (feed) => feed.playerUrl === embedUrl || feed.embedUrl === embedUrl,
+        )
+      : [];
     feeds = await hostableFeeds(wanted.length > 0 ? wanted : published, { fresh: true });
   } catch {
     return null;
@@ -369,10 +388,30 @@ export async function refreshProviderFeed(
 
   const withPlaylist = feeds.filter((feed) => Boolean(feed.manifestUrl));
   const fromPage = embedUrl
-    ? withPlaylist.find((feed) => feed.embedUrl === embedUrl)
+    ? withPlaylist.find(
+        (feed) => feed.embedUrl === embedUrl || feed.playerUrl === embedUrl,
+      )
+    : undefined;
+  let currentPath = '';
+  if (currentUrl) {
+    try {
+      currentPath = new URL(currentUrl).pathname;
+    } catch {
+      // A malformed old address cannot identify a door; quality is the fallback.
+    }
+  }
+  const fromSameDoor = currentPath
+    ? withPlaylist.find((entry) => {
+        try {
+          return new URL(entry.manifestUrl ?? '').pathname === currentPath;
+        } catch {
+          return false;
+        }
+      })
     : undefined;
   const feed =
     fromPage ??
+    fromSameDoor ??
     withPlaylist.find((entry) => entry.quality === quality) ??
     withPlaylist[0] ??
     null;

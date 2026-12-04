@@ -26,6 +26,19 @@ const EMBED = 'https://dembed.st/premiumtv/daddy.php';
 /** The origin the embed presents, which the edge reads back. */
 export const EMBED_ORIGIN = 'https://dembed.st';
 
+/**
+ * The page of a channel - the door the app opens to find out where the
+ * channel is served from.
+ *
+ * The page is the channel's own identity: it names the edge and the slug, and
+ * the address it leads to carries a token that changes. So the page is what
+ * the app keeps when the address cannot be minted - the door is opened again
+ * the next time the app reads it.
+ */
+export function mirrorChannelPage(channelId: string): string {
+  return `${EMBED}?id=${encodeURIComponent(channelId)}`;
+}
+
 /** One channel resolved to its delivery. */
 export interface MirrorDelivery {
   /** The edge that serves the playlist ("https://edge.xxxxx.top"). */
@@ -67,7 +80,7 @@ let knownEdge: string | null = null;
  * the open - the app reads them straight out of the text.
  */
 export async function mirrorDelivery(channelId: string): Promise<MirrorDelivery | null> {
-  const page = await providerText(`${EMBED}?id=${encodeURIComponent(channelId)}`, {
+  const page = await providerText(mirrorChannelPage(channelId), {
     timeoutMs: 12_000,
     headers: { 'user-agent': READER_UA, referer: 'https://thedaddy.li/' },
   });
@@ -104,9 +117,15 @@ interface TokenAnswer {
  * keeps it until a little before the end.
  */
 async function mintToken(delivery: MirrorDelivery): Promise<MirrorToken | null> {
+  // The token door is read the way the embed's own player reads it: the
+  // origin and the referer of the embed travel with the request, the same
+  // ones the edge expects on the playlist itself.
   const answer = await providerJson<TokenAnswer>(
     `${delivery.edge}/api/playlist-token?slug=${encodeURIComponent(delivery.slug)}`,
-    { timeoutMs: 8_000 },
+    {
+      timeoutMs: 8_000,
+      headers: { referer: `${EMBED_ORIGIN}/`, origin: EMBED_ORIGIN },
+    },
   );
   if (!answer || !answer.token) return null;
   const ttlMs = Math.max(30_000, (Number(answer.ttl) || 120) * 1000) - TOKEN_MARGIN_MS;

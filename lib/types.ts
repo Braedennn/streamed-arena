@@ -84,7 +84,7 @@ export interface ServerCandidate {
   readonly slotLabel: string;
   readonly quality: string;
   /** 'personal' = hosted by the app itself. */
-  readonly backend: 'cdn' | 'mirror' | 'origin' | 'host' | 'personal';
+  readonly backend: 'cdn' | 'externalcdn' | 'mirror' | 'origin' | 'host' | 'personal';
   readonly backendLabel: string;
   /**
    * The service the feed came from ("Pluto TV", "Free TV index", "CBS

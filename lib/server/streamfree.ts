@@ -5,9 +5,9 @@
 // carries the real delivery matrix:
 //   - a token map for up to four qualities (2160p/1080p/720p/540p)
 //   - a source slot ("1" or "2") — often a completely independent upstream feed
-//   - and three interchangeable media doors (/live/ on the main site, /live-cdn/
-//     on the CDN, and /live/ on the provider's mirror host) that can each serve
-//     the same variant
+//   - and the media doors (/live/ on the main site, /live-cdn/ on the CDN,
+//     /live-externalcdn/ on the external CDN, and /live/ on the mirror host)
+//     that can each serve the same variant
 //
 // Two more provider endpoints complete the picture:
 //   - /api/v1/sources/:key also lists `live_sources`: the embed pages whose
@@ -64,13 +64,21 @@ const EMBED_REFERER = STREAMFREE_REFERER;
 /**
  * Media backends that can serve a variant.
  *
- * Three of them answer with the same video: the CDN edge, the origin and the
- * provider's second front door (the mirror). The provider also lists an
- * "external" door, but it answers with a placeholder picture instead of media
- * — a mirror nobody can watch, so it is not offered.
+ * The CDN edge, the origin and the provider's second front door (the mirror)
+ * answer with the same video. Some matches are instead served through the
+ * external CDN named by get-stream-key. Its segments are PNG containers with
+ * a transport stream inside, so the probe validates their contents just as it
+ * does for every other door rather than trusting the path or content type.
  */
 const BACKENDS = [
   { id: 'cdn', label: 'CDN', host: STREAMFREE_HOST, path: 'live-cdn', referers: [EMBED_REFERER] },
+  {
+    id: 'externalcdn',
+    label: 'External CDN',
+    host: STREAMFREE_HOST,
+    path: 'live-externalcdn',
+    referers: [EMBED_REFERER],
+  },
   { id: 'origin', label: 'Origin', host: STREAMFREE_HOST, path: 'live', referers: [EMBED_REFERER] },
   {
     id: 'mirror',
@@ -90,6 +98,16 @@ const QUALITY_WEIGHT: Record<string, number> = {
   '720p': 20,
   '540p': 10,
 };
+
+/**
+ * The score of a door that did not answer.
+ *
+ * It is below every door that does answer, so the doors that work are read
+ * first. The door is kept all the same: the provider may not have switched
+ * the match on yet, and the feed behind the door is the right one all the
+ * same.
+ */
+const UNMEASURED_SCORE = -100;
 
 const PROBE_TIMEOUT_MS = 3_500;
 const SEGMENT_TIMEOUT_MS = 2_500;
@@ -141,7 +159,12 @@ export type ResolvedServer = ServerCandidate & {
 interface QualityToken {
   readonly _t: string;
   readonly _e: number;
-  readonly _n: string;
+  /** The current provider signs both kinds of segment with these fields. */
+  readonly _s?: string;
+  readonly _sa?: string;
+  readonly _ta?: string;
+  /** Older embed pages used one nonce instead. */
+  readonly _n?: string;
 }
 
 export interface EmbedInfo {
@@ -196,7 +219,21 @@ const STREAM_KEY_CACHE = new Map<string, { at: number; info: StreamKeyInfo }>();
 const STREAM_KEY_TTL_MS = 60_000;
 
 function tokenQuery(token: QualityToken): string {
-  return `?_t=${encodeURIComponent(token._t)}&_e=${encodeURIComponent(String(token._e))}&_n=${encodeURIComponent(token._n)}`;
+  const query = (key: string, value: string | number | undefined): string =>
+    `${key}=${encodeURIComponent(String(value ?? ''))}`;
+  // The playlist is unlocked by _t, but the media segments carry signatures
+  // derived from _s/_sa (and _ta for their audio). Omitting them produces a
+  // playlist full of unsigned segment URLs which all answer 403.
+  if (token._s !== undefined || token._sa !== undefined || token._ta !== undefined) {
+    return `?${[
+      query('_t', token._t),
+      query('_ta', token._ta),
+      query('_e', token._e),
+      query('_s', token._s),
+      query('_sa', token._sa),
+    ].join('&')}`;
+  }
+  return `?${query('_t', token._t)}&${query('_e', token._e)}&${query('_n', token._n)}`;
 }
 
 export function parseEmbedInfo(html: string): EmbedInfo | null {
@@ -256,9 +293,12 @@ export function renditionsForSlot(pages: readonly EmbedInfo[]): Rendition[] {
   for (const page of ordered) {
     const quality = page.quality;
     if (!quality || seen.has(quality)) continue;
-    // The token for this page's own quality; any token is a fallback for a
-    // page whose map is shaped differently.
-    const token = page.tokens[quality] ?? Object.values(page.tokens)[0];
+    // Current embeds key tokens by the full variant ("match1080p2"), while
+    // older pages used just the quality. Use this page's exact variant first:
+    // falling back to the map's first entry signs a backup feed with the base
+    // feed's token, which the media server rejects.
+    const pageVariant = page.url.replace(/[?#].*$/, '').split('/').pop() ?? '';
+    const token = page.tokens[pageVariant] ?? page.tokens[quality] ?? Object.values(page.tokens)[0];
     if (!token?._t) continue;
     seen.add(quality);
     renditions.push({ quality, suffix: page.suffix, token });
@@ -521,22 +561,11 @@ export interface ProviderBoardEntry {
   readonly viewers: number;
   readonly team1: string;
   readonly team2: string;
-  /**
-   * The feeds the provider publishes for the match, heard from its own board.
-   *
-   * The board names the embed pages of the matches that are on: the door and
-   * the quality of each. That is the list the board wants when it asks how
-   * many feeds a match has - and it is already in hand, because the board was
-   * read to put the match on the fixture list in the first place.
-   */
-  readonly published: readonly PublishedProviderFeed[];
   /** True when the provider says the match is on. */
   readonly live: boolean;
 }
 
 interface ProviderBoardSource {
-  readonly quality?: unknown;
-  readonly url?: unknown;
   readonly live?: unknown;
 }
 
@@ -578,20 +607,9 @@ export async function providerBoardEntries(): Promise<ProviderBoardEntry[]> {
           sources?: unknown;
         };
         if (typeof record.stream_key !== 'string') continue;
-        const published: PublishedProviderFeed[] = [];
-        const livePublished: PublishedProviderFeed[] = [];
         let live = false;
         for (const source of Array.isArray(record.sources) ? (record.sources as ProviderBoardSource[]) : []) {
-          const url = typeof source.url === 'string' ? source.url : '';
-          const quality = typeof source.quality === 'string' ? source.quality : '';
           if (source.live === true) live = true;
-          if (!url) continue;
-          // The provider names a door by the tail of its address: the match
-          // key, the quality and the slot ("...1080p2").
-          const key = url.split('/').filter(Boolean).at(-1) ?? url;
-          const feed: PublishedProviderFeed = { key, quality: quality || key };
-          if (source.live === true) livePublished.push(feed);
-          else published.push(feed);
         }
         entries.push({
           streamKey: record.stream_key,
@@ -602,10 +620,6 @@ export async function providerBoardEntries(): Promise<ProviderBoardEntry[]> {
           viewers: Number(record.viewers ?? 0),
           team1: typeof record.team1?.name === 'string' ? record.team1.name : '',
           team2: typeof record.team2?.name === 'string' ? record.team2.name : '',
-          // The feeds that are switched on are the ones the board counts; a
-          // match that is not on yet still publishes its doors, so they are
-          // kept as the answer when there is nothing switched on.
-          published: livePublished.length > 0 ? livePublished : published,
           live,
         });
       }
@@ -631,64 +645,6 @@ export interface ProviderFeedView {
   readonly referers: readonly string[];
 }
 
-/** One feed the provider publishes, heard from its own list. */
-export interface PublishedProviderFeed {
-  /** The provider's own name for the door. */
-  readonly key: string;
-  /** The quality the provider names ("FHD", "SD"). */
-  readonly quality: string;
-}
-
-/**
- * The feeds the provider publishes for a match, without opening a page.
- *
- * The provider's list of sources already names the doors it carries and the
- * quality of each. Reading that list is one question; opening the embed page
- * of every door to mint its token is a dozen. The board only wants to know
- * how many feeds there are, so it asks for the list.
- *
- * One door of the list is one feed. The mirror beside it is another way into
- * the same feed, not another feed - so it is not counted twice.
- */
-export async function publishedProviderFeeds(
-  streamKey: string,
-): Promise<PublishedProviderFeed[]> {
-  const sources = await sourceEmbeds(streamKey);
-  const entries = sources.live.length > 0 ? sources.live : sources.all;
-  const feeds: PublishedProviderFeed[] = [];
-  const seen = new Set<string>();
-
-  for (const entry of entries) {
-    const key = entry.url.split('/').filter(Boolean).at(-1) ?? entry.url;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    feeds.push({ key, quality: entry.quality || 'auto' });
-  }
-
-  return feeds;
-}
-
-/**
- * The feeds the provider publishes for a match, from the board itself.
- *
- * The board of the provider is read anyway - it is where the fixtures come
- * from - and for the matches that are on it names the doors they carry. So
- * the number of feeds of a match is answered without asking the provider
- * anything else: no second request for the match, no page opened, no token
- * minted.
- *
- * The answer is empty when the board does not name any door for the match -
- * either because the match is not on it, or because the provider has not
- * listed its doors yet. The caller then asks the provider directly.
- */
-export async function publishedProviderFeedsFromBoard(
-  streamKey: string,
-): Promise<PublishedProviderFeed[]> {
-  const entries = await providerBoardEntries();
-  const entry = entries.find((candidate) => candidate.streamKey === streamKey);
-  return entry ? [...entry.published] : [];
-}
-
 /**
  * The feeds of a match, with a fresh token.
  *
@@ -696,11 +652,10 @@ export async function publishedProviderFeedsFromBoard(
  * carries one token per quality, and the playlist is that token in the
  * address. The token expires, so a feed is read again when it has to be.
  *
- * The advertisement door is not one of these doors: "live-externalcdn" is
- * where the provider puts its own advert, and a feed is never taken from
- * there. The two doors that carry the match are used instead - the main site
- * and the mirror - and the mirror is the way out when the main site stops
- * answering.
+ * The external CDN is included when the provider uses it: its playlist and
+ * segment contents are measured like every other door, and its PNG container
+ * is opened by the media layer. The CDN, origin, mirror and external CDN are
+ * all offered, with the backups behind whichever door measures best.
  */
 export async function providerFeeds(streamKey: string): Promise<ProviderFeedView[]> {
   const pages = await embedPages(streamKey);
@@ -716,16 +671,13 @@ export async function providerFeeds(streamKey: string): Promise<ProviderFeedView
       const key = `${variant}:${rendition.quality}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      feeds.push({
-        quality: rendition.quality,
-        manifestUrl: `${STREAMFREE_HOST}/live/${variant}/index.m3u8${query}`,
-        referers: [STREAMFREE_REFERER],
-      });
-      feeds.push({
-        quality: rendition.quality,
-        manifestUrl: `${MIRROR_HOST}/live/${variant}/index.m3u8${query}`,
-        referers: [MIRROR_REFERER, STREAMFREE_REFERER],
-      });
+      for (const backend of BACKENDS) {
+        feeds.push({
+          quality: rendition.quality,
+          manifestUrl: `${backend.host}/${backend.path}/${variant}/index.m3u8${query}`,
+          referers: backend.referers,
+        });
+      }
     }
   }
 
@@ -1339,12 +1291,20 @@ export async function resolveServers(streamKey: string): Promise<ResolvedPool> {
   // One row per mirror. The same mirror can be reached through more than one
   // candidate (the provider publishes a page per quality for the same slot),
   // so the id is the identity: keep the best measurement, drop the rest.
+  //
+  // A door that answered with something that is not the match - an
+  // advertisement, a recording, a picture - is not offered at all: it is
+  // worse than a dead door. A door that did not answer is kept: the provider
+  // may not have switched the match on yet, and the feed behind the door is
+  // the right one all the same. The server reads it again and again, and the
+  // game plays the moment the door answers.
   const byId = new Map<string, ResolvedServer>();
   for (const entry of probes) {
     if (!entry) continue;
     const { candidate, probe } = entry;
-    if (!probe.ok || !probe.alive) continue;
-    const edgeAgeSeconds = edgeAgeFor(probe);
+    if (probe.ok && !probe.alive) continue;
+    const alive = probe.ok && probe.alive;
+    const edgeAgeSeconds = alive ? edgeAgeFor(probe) : Number.NaN;
     const id = `${candidate.slot}-${candidate.quality}-${candidate.backend}`;
     const server: ResolvedServer = {
       id,
@@ -1367,8 +1327,10 @@ export async function resolveServers(streamKey: string): Promise<ResolvedPool> {
       latencyMs: probe.latencyMs,
       edgeAgeSeconds,
       mediaSequence: probe.mediaSequence,
-      alive: true,
-      score: scoreServer(candidate.quality, edgeAgeSeconds, probe.latencyMs),
+      alive,
+      score: alive
+        ? scoreServer(candidate.quality, edgeAgeSeconds, probe.latencyMs)
+        : UNMEASURED_SCORE,
       label: `${candidate.backendLabel} · ${candidate.quality}`,
     };
     const known = byId.get(id);

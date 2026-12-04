@@ -43,6 +43,9 @@ function readTick(intervalMs: number): number {
 }
 
 function subscribeTick(intervalMs: number, listener: () => void): () => void {
+  // Some views derive their timestamp from query updates only. They must not
+  // re-render a playing video's page merely because a wall clock advanced.
+  if (intervalMs <= 0) return () => undefined;
   let listeners = tickListeners.get(intervalMs);
   if (!listeners) {
     listeners = new Set();
@@ -212,11 +215,15 @@ export interface FixturesState {
   readonly refetch: () => void;
 }
 
-export function useFixtures(): FixturesState {
+export function useFixtures(onlyFixtureId?: string): FixturesState {
   const liveQuery = useLiveMatchesQuery();
   const allQuery = useAllMatchesQuery();
   const refusedQuery = useRefusedKeysQuery();
-  const now = useNow(30_000);
+  const clock = useNow(onlyFixtureId ? 0 : 30_000);
+  const now = useMemo(
+    () => (onlyFixtureId ? Date.now() : clock),
+    [onlyFixtureId, clock, liveQuery.dataUpdatedAt, allQuery.dataUpdatedAt],
+  );
   const { favorites } = useFavorites();
 
   // The feeds the arena does not carry are left out of every board.
@@ -232,15 +239,30 @@ export function useFixtures(): FixturesState {
     [liveQuery.data, kept],
   );
 
-  const liveFixtures = useMemo(
-    () =>
-      pinFavoritesFirst(
-        kept(liveQuery.data).map((match) => toFixture(match, true, now)),
-        favorites,
-        now,
-      ),
-    [liveQuery.data, now, favorites, kept],
-  );
+  const liveFixtures = useMemo(() => {
+    const pinned = pinFavoritesFirst(
+      kept(liveQuery.data).map((match) => toFixture(match, true, now)),
+      favorites,
+      now,
+    );
+    if (!onlyFixtureId) return pinned;
+    // Only four "Also live" cards are rendered. Keep those and the selected
+    // fixture instead of rebuilding and merging every other live match.
+    const visible = new Set([onlyFixtureId]);
+    for (const fixture of pinned) {
+      if (fixture.id === onlyFixtureId) continue;
+      visible.add(fixture.id);
+      if (visible.size >= 5) break;
+    }
+    return pinned.filter((fixture) => visible.has(fixture.id));
+  }, [liveQuery.data, now, favorites, kept, onlyFixtureId]);
+
+  // A watch page needs one non-live fixture. Merging several hundred unrelated
+  // rows here used to block its renderer for seconds on every board refresh.
+  const boardMatches = useMemo(() => {
+    const matches = kept(allQuery.data);
+    return onlyFixtureId ? matches.filter((match) => match.id === onlyFixtureId) : matches;
+  }, [allQuery.data, kept, onlyFixtureId]);
 
   const allFixtures = useMemo(() => {
     const seen = new Set<string>();
@@ -253,10 +275,11 @@ export function useFixtures(): FixturesState {
       seen.add(match.id);
       merged.push(toFixture(match, isLive, now));
     };
-    for (const match of kept(liveQuery.data)) add(match, true);
-    for (const match of kept(allQuery.data)) add(match, false);
+    const liveMatches = onlyFixtureId ? liveFixtures : kept(liveQuery.data);
+    for (const match of liveMatches) add(match, true);
+    for (const match of boardMatches) add(match, false);
     return merged;
-  }, [liveQuery.data, allQuery.data, now, kept]);
+  }, [liveQuery.data, liveFixtures, boardMatches, now, kept, onlyFixtureId]);
 
   // Favorited teams pin to the top of every board while their fixture is on
   // or starting soon; ended favorites keep their usual place. The base sort

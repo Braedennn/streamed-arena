@@ -13,9 +13,10 @@
 // for, so a feed that lives a while is fed by tokens that are still young.
 
 import { mirrorEventChannels, mirrorEvents, type MirrorEvent } from '@/lib/server/mirror/schedule';
-import { mirrorManifestUrl } from '@/lib/server/mirror/edge';
+import { mirrorChannelPage, mirrorManifestUrl } from '@/lib/server/mirror/edge';
+import { wideIptvManifestUrl, wideIptvPlayer } from '@/lib/server/mirror/wideiptv';
 import { teamsOfTitle } from './names';
-import type { ProviderApi, ProviderEvent, ProviderFeed, PublishedFeed } from './types';
+import type { ProviderApi, ProviderEvent, ProviderFeed } from './types';
 
 /**
  * How the mirror's own categories become the app's sports.
@@ -49,20 +50,23 @@ function hourToStamp(minute: number | null, live: boolean): number {
   if (minute === null) return Math.floor(now.getTime() / 1000);
   const base = new Date(now);
   base.setUTCHours(Math.floor(minute / 60), minute % 60, 0, 0);
-  const nextDay = new Date(base.getTime() + 24 * 60 * 60 * 1000);
+  const daySeconds = 24 * 3600;
+  const today = Math.floor(base.getTime() / 1000);
   const nowSeconds = Math.floor(now.getTime() / 1000);
-  const first = Math.floor(base.getTime() / 1000);
-  const second = Math.floor(nextDay.getTime() / 1000);
-  return Math.abs(first - nowSeconds) <= Math.abs(second - nowSeconds) ? first : second;
+  // Today remains first so an exact tie keeps its old result. Yesterday is
+  // needed just after midnight, when last night's late event is the nearest.
+  return [today, today + daySeconds, today - daySeconds].reduce((nearest, candidate) =>
+    Math.abs(candidate - nowSeconds) < Math.abs(nearest - nowSeconds) ? candidate : nearest,
+  );
 }
 
 function eventOf(entry: MirrorEvent, nowSeconds: number): ProviderEvent {
   const teams = [entry.teams[0], entry.teams[1]] as [string, string];
   const start = hourToStamp(entry.minuteOfDay, false);
-  const delta = Math.abs(nowSeconds - start);
-  // An event whose hour sits near the clock's hour is the one that is on;
-  // the mirror's clock is not the app's, so the window is wide on purpose.
-  const live = entry.minuteOfDay === null || delta < 2.5 * 3600 || delta > 21.5 * 3600;
+  // A scheduled event goes on air at its start, never hours before it. The
+  // nearest-day placement above already handles midnight, so a large absolute
+  // time difference must not wrap a game nearly a day away into "live".
+  const live = entry.minuteOfDay === null || (nowSeconds >= start && nowSeconds - start < 2.5 * 3600);
   return {
     id: entry.id,
     title: entry.league ? `${entry.league} — ${teams.join(' vs ')}` : teams.join(' vs '),
@@ -93,26 +97,52 @@ export const daddyliveApi: ProviderApi = {
     // Every channel of the event is one way into the same picture. The app
     // takes them all: a channel that is switched off is refused by the
     // probe, and one that answers wins.
-    const feeds = await Promise.all(channels.slice(0, 12).map(async (channel) => ({
-      eventId: event.id,
-      quality: 'HD',
-      title: channel.name,
-      manifestUrl: await mirrorManifestUrl(channel.id).catch(() => null),
-      playerUrl: null,
-      referers: ['https://dembed.st/'] as const,
-    })));
-    return feeds.filter((feed) => Boolean(feed.manifestUrl));
-  },
+    //
+    // A channel whose address cannot be minted right now is kept all the
+    // same: the edge of the mirror moves, and a channel that is out for a
+    // minute is not a channel that is gone. The page of the channel is what
+    // the app opens again when it reads the door - so the game plays the
+    // moment the edge answers.
+    const feeds = await Promise.all(
+      channels.slice(0, 12).map(async (channel) => {
+        // The two independent page lookups share the wait rather than adding
+        // their timeouts one after another.
+        const [embed, player] = await Promise.all([
+          mirrorManifestUrl(channel.id).catch(() => null),
+          wideIptvPlayer(channel.id).catch(() => null),
+        ]);
+        // The same channel behind a second door: the mirror's own player
+        // pages hand the playlist out from a machine of their own, and a
+        // channel whose edge is refusing the app is not a channel that is
+        // gone. Both doors are offered: the probe plays what answers and the
+        // rest stay behind it.
+        const wide = player ? await wideIptvManifestUrl(channel.id).catch(() => null) : null;
 
-  /**
-   * What the mirror publishes for the match, from its own schedule.
-   *
-   * The schedule names every channel that carries the match, and a channel is
-   * one way into the same picture. The address of a channel is minted when it
-   * is played, not when it is counted.
-   */
-  async publishedFeeds(event: ProviderEvent): Promise<PublishedFeed[]> {
-    const channels = mirrorEventChannels(event.id) ?? [];
-    return channels.slice(0, 12).map((channel) => ({ key: channel.id, quality: 'HD' }));
+        const doors: ProviderFeed[] = [
+          {
+            eventId: event.id,
+            quality: 'HD',
+            title: channel.name,
+            manifestUrl: embed,
+            playerUrl: null,
+            embedUrl: mirrorChannelPage(channel.id),
+            referers: ['https://dembed.st/'] as const,
+          },
+        ];
+        if (player && wide) {
+          doors.push({
+            eventId: event.id,
+            quality: 'HD',
+            title: `${channel.name} (mirror player)`,
+            manifestUrl: wide,
+            playerUrl: null,
+            embedUrl: player,
+            referers: [player, wide],
+          });
+        }
+        return doors;
+      }),
+    );
+    return feeds.flat();
   },
 };

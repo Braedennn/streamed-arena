@@ -6,10 +6,11 @@ import { HlsPlayer } from '@/components/arena/HlsPlayer';
 import { ProviderPlayer } from '@/components/arena/ProviderPlayer';
 import { StreamSwitcher } from '@/components/arena/StreamSwitcher';
 import { GameStats } from '@/components/watch/GameStats';
+import { MatchLoadingBackdrop } from '@/components/media/MatchLoadingBackdrop';
 import { useCountdown } from '@/lib/hooks';
 import { isFresh, useServerPool } from '@/lib/servers';
 import { compactCountdown } from '@/lib/utils';
-import type { Fixture } from '@/lib/types';
+import type { Fixture, ServerCandidate } from '@/lib/types';
 
 /** How often a watching page says "still here". */
 const WATCH_HEARTBEAT_MS = 10_000;
@@ -48,6 +49,30 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
   const [reloadToken, setReloadToken] = React.useState(0);
   /** The timer that asks the player to try again after a hiccup. */
   const retryTimerRef = React.useRef<number | null>(null);
+  /**
+   * The last server the pool actually named, kept between polls.
+   *
+   * A poll that comes back empty - one resolver hiccup, one provider that
+   * closed its door for a moment - must not take the player off the screen:
+   * the game is behind the last address the pool gave, and the next poll
+   * names it again. The player keeps its address and the picture stays.
+   */
+  const lastGoodServerRef = React.useRef<ServerCandidate | null>(null);
+  /**
+   * True once this match had media on the screen, for as long as it is open.
+   *
+   * The channel's own state moves between feeds - a token refresh, a door
+   * that went quiet, the look-up that follows - and the row reports what it
+   * is doing at that moment. None of that is a reason to tear the player
+   * down: the player holds its window, the app serves what it has, and the
+   * hunt for the next feed runs behind the same playlist.
+   */
+  const [everReady, setEverReady] = React.useState(false);
+
+  React.useEffect(() => {
+    setEverReady(false);
+    lastGoodServerRef.current = null;
+  }, [fixture.id]);
 
   React.useEffect(
     () => () => {
@@ -80,6 +105,17 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
   React.useEffect(() => {
     if (directServer && directServer.id !== activeDirectId) setActiveDirectId(directServer.id);
   }, [directServer, activeDirectId]);
+
+  // The server the screen is built on: the pool's pick, or the last one it
+  // named. A poll that comes back empty does not take the player away.
+  React.useEffect(() => {
+    if (directServer) lastGoodServerRef.current = directServer;
+  }, [directServer]);
+  const shownServer = directServer ?? lastGoodServerRef.current;
+
+  React.useEffect(() => {
+    if (shownServer?.state === 'ready') setEverReady(true);
+  }, [shownServer?.state]);
 
   // A server that comes back to life is tried again.
   //
@@ -139,7 +175,7 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
     };
   }, [fixture.id]);
 
-  const effectiveUrl = directServer?.playerUrl ?? directServer?.proxyUrl ?? '';
+  const effectiveUrl = shownServer?.playerUrl ?? shownServer?.proxyUrl ?? '';
   // While the app's own server is still starting, wait for it instead of
   // showing anything else - the app's server is the only player there is.
   const waitingForServers = pool.isLoading && !directServer && fixture.status !== 'upcoming';
@@ -147,6 +183,10 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
   // The provider has not switched this match on yet: there is no media to
   // host, so the server list stays empty on purpose.
   const feedNotStarted = pool.state === 'waiting';
+  // The app's server has media once it has fetched its first segments - and
+  // it stays on the screen for the rest of the session: a channel that is
+  // moving between feeds is not a channel with nothing to serve.
+  const serverHasMedia = Boolean(shownServer) && (shownServer?.state === 'ready' || everReady);
   // The app does not carry this feed at all (see lib/broadcasters.ts). It is
   // not a failure and it will not change, so no player is started.
   const feedRefused = pool.state === 'refused';
@@ -185,25 +225,33 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
       <div className="min-w-0 space-y-4">
         <div className="relative aspect-video w-full overflow-hidden rounded-md border border-edge bg-void-950">
           {isLoadingStreams ? (
-            <div className="absolute inset-0 grid place-items-center bg-void-950 px-6 text-center">
-              <div className="flex max-w-md flex-col items-center gap-3">
-                <Loader2 className="h-7 w-7 animate-spin text-live" />
-                <p className="text-[11px] uppercase tracking-[0.28em] text-ink-400">
+            <div className="absolute inset-0 bg-black px-6 text-center">
+              <MatchLoadingBackdrop
+                title={fixture.title}
+                category={fixture.category}
+                home={fixture.home}
+                away={fixture.away}
+              />
+              <div className="absolute inset-x-0 bottom-4 mx-auto flex max-w-md flex-col items-center gap-2">
+                <Loader2 className="h-5 w-5 animate-spin text-live" />
+                <p className="text-[10px] uppercase tracking-[0.24em] text-ink-400">
                   Starting the app’s own server
                 </p>
-                <LoadingNotice />
+                <div className="hidden sm:block">
+                  <LoadingNotice />
+                </div>
               </div>
             </div>
-          ) : feedRefused && !directServer ? (
+          ) : feedRefused && !shownServer ? (
             /* The app does not carry this feed. Starting a third party's own
                player would only put a feed nobody asked for on the screen. */
             <StreamNotCarried />
-          ) : (feedNotStarted || fixture.status === 'upcoming') && !directServer ? (
+          ) : (feedNotStarted || fixture.status === 'upcoming') && !serverHasMedia ? (
             /* The provider has not switched the feed on. Its own player would
                only load ads and an offline message, so the app says what is
                really going on and keeps checking for the feed. */
             <StreamStartingSoon countdownLabel={compactCountdown(countdown)} status={fixture.status} />
-          ) : !directServer ? (
+          ) : !shownServer ? (
             /* The app's server is looking for the feed. It hosts the match
                itself - there is no third-party player to fall back to. */
             <StreamNoMedia
@@ -211,20 +259,22 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
               status={fixture.status}
               countdownLabel={compactCountdown(countdown)}
               missing={feedMissing}
+              detail={pool.detail}
             />
-          ) : directServer?.playerUrl ? (
+          ) : shownServer?.playerUrl ? (
             /* The provider publishes the match inside its own page: there is
                nothing for the app to host, so the app shows the provider's
                player. */
             <ProviderPlayer
-              key={`${reloadToken}-${directServer.playerUrl}`}
-              src={directServer.playerUrl}
-              label={directServer.backendLabel}
+              key={`${reloadToken}-${shownServer.playerUrl}`}
+              src={shownServer.playerUrl}
+              label={shownServer.backendLabel}
             />
           ) : (
             <HlsPlayer
               key={`${reloadToken}-${effectiveUrl}`}
               src={effectiveUrl}
+              fixture={fixture}
               onError={handlePlaybackError}
             />
           )}
@@ -237,10 +287,10 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
             label="Reload player"
             disabled={!effectiveUrl}
           />
-          {directServer ? (
+          {shownServer ? (
             <span className="ml-auto font-mono text-[10px] uppercase tracking-[0.16em] text-volt">
-              {directServer.backendLabel}
-              {directServer.quality ? ` · ${directServer.quality}` : ''} · {directServer.slotLabel}
+              {shownServer.backendLabel}
+              {shownServer.quality ? ` · ${shownServer.quality}` : ''} · {shownServer.slotLabel}
             </span>
           ) : null}
         </div>
@@ -252,6 +302,7 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
           server={directServer}
           loading={pool.isLoading}
           state={pool.state}
+          detail={pool.detail}
           services={pool.services}
           choice={pool.choice}
           onChoose={pool.choose}
@@ -357,11 +408,13 @@ function StreamNoMedia({
   status,
   countdownLabel,
   missing,
+  detail,
 }: {
   onRetry: () => void;
   status: string;
   countdownLabel: string;
   missing: boolean;
+  detail: string | null;
 }) {
   return (
     <div className="absolute inset-0 grid place-items-center bg-void-950 px-6 text-center">
@@ -373,11 +426,13 @@ function StreamNoMedia({
         <p className="text-xs leading-relaxed text-ink-400">
           {status === 'upcoming'
             ? `The feed opens at kick-off — ${countdownLabel} to go. The app's own server starts fetching it as soon as there is media.`
-            : missing
-              ? 'There is no video for this feed right now. The app checks again by itself and starts playing the moment there is media — there is no third-party player to fall back to.'
-              : 'The app’s own server is looking for this feed. It fetches the media ahead of the player and serves it from its own disk — the moment there is media, it starts playing.'}
+            : detail
+              ? `${detail}. Use Look again to start a new bounded attempt.`
+              : missing
+                ? 'There is no video for this feed right now. The app checks again by itself and starts playing the moment there is media — there is no third-party player to fall back to.'
+                : 'The app’s own server is looking for this feed. It fetches the media ahead of the player and serves it from its own disk — the moment there is media, it starts playing.'}
         </p>
-        <LoadingNotice />
+        {detail ? null : <LoadingNotice />}
         <button
           type="button"
           onClick={onRetry}

@@ -39,6 +39,30 @@
     outline: none;
   }
 
+  /* TV focus is a neutral movement cue, not a second colored selection box. */
+  [data-tv-focus]:focus-visible {
+    outline: none;
+  }
+
+  a[data-tv-focus]:is(:focus-visible, [data-tv-lit='true']),
+  button[data-tv-focus]:is(:focus-visible, [data-tv-lit='true']) {
+    animation: tv-focus-pop 160ms ease-out;
+    transform: translateY(-2px) scale(1.018);
+  }
+
+  [data-tv-nav] a[data-tv-focus]:is(:focus-visible, [data-tv-lit='true']) {
+    transform: translateX(4px);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    a[data-tv-focus]:is(:focus-visible, [data-tv-lit='true']),
+    button[data-tv-focus]:is(:focus-visible, [data-tv-lit='true']),
+    [data-tv-nav] a[data-tv-focus]:is(:focus-visible, [data-tv-lit='true']) {
+      animation: none;
+      transform: none;
+    }
+  }
+
   ::selection {
     @apply bg-volt text-void;
   }
@@ -130,6 +154,11 @@
   .safe-bottom {
     padding-bottom: env(safe-area-inset-bottom);
   }
+}
+
+@keyframes tv-focus-pop {
+  from { scale: 0.97; }
+  to { scale: 1; }
 }
 
 video::-webkit-media-controls {

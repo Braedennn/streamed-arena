@@ -33,6 +33,8 @@ interface FixtureHubProps {
   isLoading: boolean;
   isFetching: boolean;
   isError: boolean;
+  /** The match the hero already shows, so the quiet board does not show it twice. */
+  featuredId?: string | null;
   onRefresh: () => void;
   onWatch: (fixture: Fixture) => void;
 }
@@ -52,6 +54,7 @@ export function FixtureHub({
   isLoading,
   isFetching,
   isError,
+  featuredId,
   onRefresh,
   onWatch,
 }: FixtureHubProps) {
@@ -185,6 +188,7 @@ export function FixtureHub({
           ) : filteredLive.length === 0 ? (
             <EmptyState
               upcoming={upcoming}
+              featuredId={featuredId}
               sports={sports}
               onRefresh={onRefresh}
               onBrowse={() => onTabChange('upcoming')}

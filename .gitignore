@@ -18,11 +18,19 @@ scripts/installer.iss
 # the template - this one is the user's own)
 personal-sources.json
 
+# the mirror's last good schedule, kept while the site refuses to answer
+mirror-schedule.json
+
 # typescript
 *.tsbuildinfo
 
 # electron
 .electron-cache/
+
+# local Android build tools
+/.android-sdk/
+/.android-tools/
+/.gradle/
 
 # misc
 .DS_Store

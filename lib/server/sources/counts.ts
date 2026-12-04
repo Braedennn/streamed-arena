@@ -1,24 +1,29 @@
 // How many feeds a match has.
 //
 // The board shows the number of feeds of every match that is on, and the
-// number is found by asking the providers what they publish for that match.
-// A list of feeds is read without measuring anything: no page is opened, no
-// segment is fetched, nothing is played. That is what makes it cheap enough
-// to do for every match on the board.
+// number is the number of feeds the app has seen answer: the playlist came,
+// it held segments, and the newest one was video. That is the same question
+// the app asks when it opens a match - so the number on the card is the
+// number the user gets when they click it.
+//
+// A provider's own list is not that number. A provider publishes a door for a
+// match that has not started yet, a door whose token has expired, a door on
+// an edge that is cold - and a card that says "12 feeds" over a match that
+// plays nothing is exactly the bug this number used to be.
 //
 // The work happens in the background, one match at a time, so the board is
 // never waiting for it: the board answers with the numbers it has, and the
-// rest fill in as they are found.
-//
-// A match the user has opened is measured instead: the app fetches the media
-// of that match anyway, and what it measured is the truth - so the board
-// shows the measured number for it.
+// rest fill in as they are found. While the app is still looking, the card
+// says "looking for feeds" - never "0 feeds".
 
 import { strictMode } from '@/lib/server/mode';
-import { matchContext } from '@/lib/server/sources/resolve';
-import { providerMatchesForMatch } from '@/lib/server/sources/providers';
-import { teamsOfTitle } from '@/lib/server/sources/providers/names';
-import type { ProviderMatch } from '@/lib/server/sources/providers';
+import { isProviderMatch, resolveServers } from '@/lib/server/streamfree';
+import { resolveNativeMatchSources } from '@/lib/server/sources/resolve';
+import { isHdQuality, verifiedOf, type VerifiedFeeds } from '@/lib/server/sources/verified';
+import { hasWatchers } from '@/lib/server/media/watchers';
+
+export { isHdQuality, verifiedOf };
+export type { VerifiedFeeds };
 
 export interface FeedCount {
   /** How many feeds there are. */
@@ -27,9 +32,9 @@ export interface FeedCount {
   readonly hd: boolean;
   /** When the number was taken. */
   readonly at: number;
-  /** True when the number was measured rather than counted from a list. */
+  /** True when the app itself played the feeds of the match. */
   readonly measured: boolean;
-  /** False when the app could not look - it is on its own. */
+  /** False when the app has not found a feed that answered yet. */
   readonly known: boolean;
 }
 
@@ -39,12 +44,18 @@ const COUNT_TTL_MS = 5 * 60_000;
 const JOB_PAUSE_MS = 400;
 /** How many matches may wait to be counted. */
 const MAX_QUEUE = 64;
-/** How many matches may be counted at the same time. */
-const MAX_WORKERS = 3;
-/** How long a count may take before the board stops waiting on it. */
-const COUNT_DEADLINE_MS = 12_000;
-/** How long the board waits before asking again for a number it does not have. */
-const RETRY_AFTER_MS = 45_000;
+/** Board measurements run one at a time; selected playback owns the network. */
+const MAX_WORKERS = 1;
+/**
+ * How long the app waits before it looks again for a number it does not have.
+ *
+ * A count that found nothing means the feeds did not answer - and looking
+ * again means opening the pages of the match and asking its feeds once more.
+ * That is worth doing now and then, and worth doing when the user opens the
+ * match; it is not worth doing every few seconds for every match on the
+ * board.
+ */
+const RETRY_AFTER_MS = 2 * 60_000;
 
 const STORE_KEY = '__arena_feed_counts__';
 
@@ -64,20 +75,6 @@ function store(): Store {
   return created;
 }
 
-/**
- * Is a feed served in 720p or better?
- *
- * The providers name the quality in words ("HD", "SD") and in numbers
- * ("1080p", "540p"), so both are read.
- */
-export function isHdQuality(quality: string): boolean {
-  const text = quality.trim().toLowerCase();
-  if (!text) return false;
-  if (text === 'hd' || text === 'fhd' || text === 'uhd' || text === '4k') return true;
-  const value = Number.parseInt(text, 10);
-  return Number.isFinite(value) && value >= 720;
-}
-
 /** What the app knows about the feeds of a match right now. */
 export function feedCountOf(streamKey: string): FeedCount | undefined {
   const entry = store().counts.get(streamKey);
@@ -94,31 +91,54 @@ export function feedCountOf(streamKey: string): FeedCount | undefined {
   return entry;
 }
 
+/* ------------------------------------------------------------------ */
+/* The feeds the app has verified                                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The feeds of a match that answered, looked up now.
+ *
+ * The native providers are asked who knows the match, every feed they publish
+ * is measured, and the ones that played are counted. The clicked-match-only
+ * fallback is deliberately excluded: loading the board never resolves AK47.
+ */
+export async function verifiedFeedsFor(streamKey: string): Promise<VerifiedFeeds> {
+  const [pool, resolution] = await Promise.all([
+    isProviderMatch(streamKey)
+      .then((known) => (known ? resolveServers(streamKey) : null))
+      .catch(() => null),
+    resolveNativeMatchSources(streamKey).catch(() => null),
+  ]);
+  if (!resolution) return { count: 0, hd: false };
+  return verifiedOf(pool?.servers ?? [], resolution.sources);
+}
+
 /**
  * Writes down what the app measured.
  *
  * A measured number is the truth: the app fetched the media of that match
  * and counted the feeds that played. It is not overwritten by a number that
- * was only counted from a provider's list.
+ * was only looked up in the background.
  *
- * One exception: a measurement that found nothing does not erase a number
- * the providers published. The providers still publish those feeds - the app
- * could not play them from this machine - and the board should not tell the
- * user that the match has none.
+ * One exception: a measurement that found nothing is not written down. It is
+ * not a statement about the match - it says that the app could not play any
+ * of its feeds from this machine. The board should not tell the user that a
+ * match that is on has no feeds: it says "looking" until the app has
+ * something to show.
  */
 export function noteFeedCount(streamKey: string, count: number, hd: boolean): void {
   const s = store();
   const existing = s.counts.get(streamKey);
   if (existing && existing.measured && Date.now() - existing.at < COUNT_TTL_MS) return;
-  if (
-    count === 0 &&
-    existing &&
-    existing.known &&
-    existing.count > 0 &&
-    Date.now() - existing.at < COUNT_TTL_MS
-  ) {
-    return;
-  }
+  /*
+   * A measurement that found nothing is not written down.
+   *
+   * It is not a statement about the match: it says that the app could not
+   * play any of its feeds from this machine. The providers still publish
+   * them, and the board should not tell the user that a match that is on has
+   * no feeds - it says "looking" until the app has something to show.
+   */
+  if (count <= 0) return;
   s.counts.set(streamKey, { count, hd, at: Date.now(), measured: true, known: true });
 }
 
@@ -129,7 +149,7 @@ export function noteFeedCount(streamKey: string, count: number, hd: boolean): vo
  * the match is only counted once.
  */
 export function requestFeedCount(streamKey: string): void {
-  if (!streamKey) return;
+  if (!streamKey || hasWatchers()) return;
   const s = store();
   const existing = s.counts.get(streamKey);
   if (existing) {
@@ -153,6 +173,11 @@ async function pump(): Promise<void> {
   s.running = true;
   try {
     for (;;) {
+      if (s.queue.length === 0) break;
+      if (hasWatchers()) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        continue;
+      }
       const key = s.queue.shift();
       if (!key) break;
       const work = countOne(key);
@@ -180,54 +205,40 @@ async function pump(): Promise<void> {
  * A number that was measured - the app fetched the media of that match and
  * counted the feeds that really played - is the truth about it, and a number
  * that was only read from a provider's list does not take its place.
+ *
+ * A number that was found is not thrown away by a later look that found
+ * nothing: a feed that was answered a minute ago was a feed, and the app
+ * that cannot play it now does not make it a feed that never existed. The
+ * number stays until it is old enough to be looked up again.
  */
 function writeCount(s: Store, streamKey: string, count: FeedCount): void {
   const existing = s.counts.get(streamKey);
-  if (existing && existing.measured && Date.now() - existing.at < COUNT_TTL_MS) return;
+  if (existing && Date.now() - existing.at < COUNT_TTL_MS) {
+    if (existing.measured) return;
+    if (existing.known && !count.known) return;
+  }
   s.counts.set(streamKey, count);
 }
 
 /**
- * Counts one match and writes down what it found.
- *
- * The count has a deadline, because the board is waiting for the number: a
- * provider that takes its time must not hold the board up. The work is not
- * thrown away when the deadline passes - it is left to finish and write down
- * its answer, so a slow provider still gets its number onto the board a
- * moment later.
+ * Counts one match and writes down what it found. The board never waits on
+ * this asynchronous work, and its worker stays occupied until the real media
+ * measurements finish so the concurrency limit cannot be bypassed.
  */
 async function countOne(streamKey: string): Promise<void> {
-  const s = store();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<'deadline'>((resolve) => {
-    timer = setTimeout(() => resolve('deadline'), COUNT_DEADLINE_MS);
-  });
-  const work = lookForFeeds(streamKey);
-  try {
-    const outcome = await Promise.race([work, deadline]);
-    if (outcome === 'deadline') {
-      // The work goes on in the background and writes its answer down when it
-      // has one.
-      void work
-        .then((count) => {
-          if (count.known) writeCount(s, streamKey, count);
-        })
-        .catch(() => undefined);
-      return;
-    }
-    writeCount(s, streamKey, outcome);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  // Keep the key in `working` until the actual resolver settles. Returning at
+  // a wrapper deadline while its probes continue would admit more board work
+  // and let the same match start a second measurement underneath the first.
+  writeCount(store(), streamKey, await lookForFeeds(streamKey));
 }
 
 /**
- * The feeds the providers publish for a match.
+ * The feeds of a match that answered.
  *
- * Every provider that knows the match is asked what it publishes for it. The
- * answer is the provider's own list: no page is opened, no token is minted,
- * no segment is fetched. That is what makes it cheap enough to do for every
- * match on the board.
+ * Every provider that knows the match is asked for its feeds, every feed is
+ * measured the way the app measures a feed when it plays it, and the ones
+ * that played are counted. The answer is the same one the app gives when the
+ * user opens the match - so the board can say the number before the click.
  */
 async function lookForFeeds(streamKey: string): Promise<FeedCount> {
   try {
@@ -235,65 +246,34 @@ async function lookForFeeds(streamKey: string): Promise<FeedCount> {
     // pages are read when the match is opened. There is nothing to count
     // here, and the board says "looking" rather than a number it cannot
     // stand behind.
-    if (await strictMode()) {
+    if (hasWatchers() || (await strictMode()) || hasWatchers()) {
       return { count: 0, hd: false, at: Date.now(), measured: false, known: false };
     }
 
-    const { game, providerName } = await matchContext(streamKey, true);
-    const teams: [string, string] = game
-      ? [game.home?.name ?? '', game.away?.name ?? '']
-      : teamsOfTitle(providerName);
-    const matches = await providerMatchesForMatch(streamKey, providerName, teams);
+    const verified = await verifiedFeedsFor(streamKey);
     if (process.env.ARENA_MEDIA_DEBUG === '1') {
       console.log(
-        `[counts] ${streamKey}: game=${game?.id ?? '(none)'} provider=${providerName || '(none)'} teams=${teams.join(' vs ')} matches=${matches
-          .map((match) => `${match.api.id}:${match.event.id}`)
-          .join(',')}`,
+        `[counts] ${streamKey}: ${verified.count} feeds answered (hd=${verified.hd})`,
       );
-    }
-
-    const lists = await Promise.all(
-      matches.map(async (match) => {
-        try {
-          return await publishedFeedsOf(match);
-        } catch {
-          // A provider that does not answer has no feeds to count.
-          return [];
-        }
-      }),
-    );
-
-    if (process.env.ARENA_MEDIA_DEBUG === '1') {
-      console.log(
-        `[counts] ${streamKey}: listed ${lists.reduce((total, list) => total + list.length, 0)} feeds`,
-      );
-    }
-
-    let count = 0;
-    let hd = false;
-    const seen = new Set<string>();
-    for (const list of lists) {
-      for (const feed of list) {
-        const key = `${feed.providerId}|${feed.key}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        count += 1;
-        if (isHdQuality(feed.quality)) hd = true;
-      }
     }
 
     // A match that is on never claims to have no feeds.
     //
-    // The providers are asked here, in the background, and a provider that
-    // answers with an empty list - because its board has not caught up yet,
-    // or because it is in the middle of switching the match on - has not said
-    // that the match has no feeds. It has said nothing. The board says
-    // "looking" then, and the number turns up when the providers answer.
-    if (count === 0) {
+    // A feed that did not answer - because the provider has not switched the
+    // match on yet, or because the token has expired - has not said that the
+    // match has no feeds. It has said nothing. The board says "looking" then,
+    // and the number turns up when the feed answers.
+    if (verified.count === 0) {
       return { count: 0, hd: false, at: Date.now(), measured: false, known: false };
     }
 
-    return { count, hd, at: Date.now(), measured: false, known: true };
+    return {
+      count: verified.count,
+      hd: verified.hd,
+      at: Date.now(),
+      measured: false,
+      known: true,
+    };
   } catch (error) {
     // The app could not look. The board says "looking" and asks again later.
     if (process.env.ARENA_MEDIA_DEBUG === '1') {
@@ -303,21 +283,4 @@ async function lookForFeeds(streamKey: string): Promise<FeedCount> {
     }
     return { count: 0, hd: false, at: Date.now(), measured: false, known: false };
   }
-}
-
-/** What one provider publishes for a match, with the provider's own name. */
-async function publishedFeedsOf(
-  match: ProviderMatch,
-): Promise<readonly { providerId: string; key: string; quality: string }[]> {
-  const published = match.api.publishedFeeds
-    ? await match.api.publishedFeeds(match.event)
-    : await match.api.feeds(match.event).then((feeds) =>
-        feeds.map((feed) => ({
-          key: feed.manifestUrl ?? feed.playerUrl ?? '',
-          quality: feed.quality,
-        })),
-      );
-  return published
-    .filter((feed) => Boolean(feed.key))
-    .map((feed) => ({ providerId: match.api.id, key: feed.key, quality: feed.quality }));
 }

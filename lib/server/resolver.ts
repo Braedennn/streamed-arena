@@ -518,3 +518,53 @@ export async function resolverFetch(
     return null;
   }
 }
+
+/**
+ * Reads a segment of a browser door with the browser's stack.
+ *
+ * The door that reads the client is read by the handshake, not by the
+ * address: its playlists answer the app's plain client today and refuse it
+ * tomorrow, and so do its segments. The playlist relay is the older road;
+ * this one carries the media the app's server caches - a few megabytes at a
+ * time, through the loopback interface.
+ *
+ * Returns null when the resolver is not there, the way the playlist relay
+ * does: the caller then reads the address the plain way.
+ */
+export async function resolverMediaFetch(
+  url: string,
+  options: { timeoutMs?: number; referer?: string } = {},
+): Promise<RelayedResponse | null> {
+  if (!(await resolverAwake())) {
+    if (!(await ensureResolver())) return null;
+  }
+
+  const timeoutMs = options.timeoutMs ?? 20_000;
+  const referer = options.referer ? `&referer=${encodeURIComponent(options.referer)}` : '';
+  try {
+    const response = await fetch(`${BASE}/media?url=${encodeURIComponent(url)}${referer}`, {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const body = Buffer.from(await response.arrayBuffer());
+    const headers: Record<string, string> = {};
+    response.headers.forEach((value, name) => {
+      headers[name] = value;
+    });
+
+    // The resolver's own failures are an envelope of words, not media bytes.
+    const contentType = headers['content-type'] ?? '';
+    if (contentType.includes('application/json')) {
+      try {
+        const payload = JSON.parse(body.toString('utf8')) as { error?: string };
+        if (typeof payload.error === 'string') return null;
+      } catch {
+        return null;
+      }
+    }
+
+    return { status: response.status, headers, body, source: headers['x-arena-source'] ?? url, page: null };
+  } catch {
+    return null;
+  }
+}

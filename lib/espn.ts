@@ -137,12 +137,45 @@ export function espnScoreboard(sport: string, league: string, dates?: string): P
   ).then((data) => data.events ?? []);
 }
 
+/**
+ * The ways two boards write the same city.
+ *
+ * One board writes "LA Clippers" and another writes "Los Angeles Clippers",
+ * and the two names are the same team. The abbreviations are expanded before
+ * the names are compared - otherwise the app shows the same match twice, and
+ * asks one provider about a match the other provider knows.
+ */
+const CITY_ABBREVIATIONS: Record<string, string> = {
+  la: 'los angeles',
+  ny: 'new york',
+  nyc: 'new york',
+  sf: 'san francisco',
+  tb: 'tampa bay',
+  kc: 'kansas city',
+  no: 'new orleans',
+  ne: 'new england',
+  sj: 'san jose',
+  nsh: 'nashville',
+  phx: 'phoenix',
+  okc: 'oklahoma city',
+  psg: 'paris saintgermain',
+};
+
 function normalizeTeamName(name: string): string {
-  return name
+  const text = name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/[^a-z0-9 ]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+  if (!text) return '';
+  // The abbreviations are expanded one word at a time, so "LA Clippers" and
+  // "Los Angeles Clippers" become the same name.
+  return text
+    .split(' ')
+    .map((token) => CITY_ABBREVIATIONS[token] ?? token)
+    .join(' ');
 }
 
 // Words shared by half the clubs on any scoreboard — matching on these alone
@@ -157,13 +190,17 @@ function teamNameScore(a: string, b: string): number {
   const nb = normalizeTeamName(b);
   if (!na || !nb) return 0;
   if (na === nb) return 3;
-  const tokensA = na.split(' ');
-  const tokensB = new Set(nb.split(' '));
-  // Whole-word containment ("Arsenal" in "Arsenal FC"), not substring.
-  if (tokensA.every((token) => tokensB.has(token)) || [...tokensB].every((token) => tokensA.includes(token))) {
+  const tokensA = na.split(' ').filter((token) => !GENERIC_TOKENS.has(token));
+  const tokensB = new Set(nb.split(' ').filter((token) => !GENERIC_TOKENS.has(token)));
+  // Whole-word containment ("Arsenal" in "Arsenal FC" and "Vitoria Guimaraes"
+  // in "Vitória de Guimaraes"), never substring or generic-token matching.
+  if (
+    tokensA.length > 0 && tokensB.size > 0 &&
+    (tokensA.every((token) => tokensB.has(token)) || [...tokensB].every((token) => tokensA.includes(token)))
+  ) {
     return 2;
   }
-  return tokensA.some((token) => !GENERIC_TOKENS.has(token) && tokensB.has(token)) ? 1 : 0;
+  return tokensA.some((token) => tokensB.has(token)) ? 1 : 0;
 }
 
 export interface MatchedEvent {

@@ -72,6 +72,7 @@ export async function GET(request: Request) {
         // picked ("auto" when the app decides by itself).
         services: pool.services,
         choice: pool.choice,
+        detail: pool.detail ?? null,
       },
       { headers: { 'cache-control': 'no-store' } },
     );
@@ -142,6 +143,7 @@ export async function POST(request: Request) {
         state: pool.state,
         services: pool.services,
         choice: pool.choice,
+        detail: pool.detail ?? null,
       },
       { headers: { 'cache-control': 'no-store' } },
     );

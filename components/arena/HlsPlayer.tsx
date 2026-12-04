@@ -14,8 +14,11 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { MatchLoadingBackdrop } from '@/components/media/MatchLoadingBackdrop';
 import { cn } from '@/lib/utils';
 import { loadVolumePreference, saveVolumePreference } from '@/lib/volume';
+import { liveSyncSeconds, startupBufferSeconds } from '@/lib/playback-startup';
+import type { Fixture } from '@/lib/types';
 
 interface Level {
   height: number;
@@ -25,6 +28,7 @@ interface Level {
 interface HlsPlayerProps {
   src: string;
   onError?: (message: string) => void;
+  fixture?: Fixture;
 }
 
 /** How long the controls may sit untouched before they get out of the way. */
@@ -39,8 +43,9 @@ const IDLE_HIDE_MS = 3_000;
  * — the player un-idled itself for a hiccup nobody can even see.
  */
 const STALL_GRACE_MS = 800;
+const DEFAULT_TARGET_SECONDS = 4;
 
-export function HlsPlayer({ src, onError }: HlsPlayerProps) {
+export function HlsPlayer({ src, onError, fixture }: HlsPlayerProps) {
   const videoRef = React.useRef<HTMLVideoElement>(null);
   const containerRef = React.useRef<HTMLDivElement>(null);
   const hlsRef = React.useRef<HlsType | null>(null);
@@ -71,6 +76,8 @@ export function HlsPlayer({ src, onError }: HlsPlayerProps) {
   /** Only mouse-driven devices get the idle behaviour (touch has no cursor). */
   const [finePointer, setFinePointer] = React.useState(true);
   const onErrorRef = React.useRef(onError);
+  const playWhenBufferedRef = React.useRef<() => void>(() => undefined);
+  const startupBufferRef = React.useRef(startupBufferSeconds(0, DEFAULT_TARGET_SECONDS));
 
   React.useEffect(() => {
     onErrorRef.current = onError;
@@ -95,6 +102,18 @@ export function HlsPlayer({ src, onError }: HlsPlayerProps) {
       setLevels([]);
       setLevelIndex(-1);
 
+      let startupComplete = false;
+      const playWhenBuffered = () => {
+        if (startupComplete || cancelled || video.buffered.length === 0) return;
+        const forward = video.buffered.end(video.buffered.length - 1) - video.currentTime;
+        if (forward < startupBufferRef.current) return;
+        startupComplete = true;
+        void video.play().catch(() => {
+          if (!cancelled) setStatus('paused');
+        });
+      };
+      playWhenBufferedRef.current = playWhenBuffered;
+
       const module = await import('hls.js');
       if (cancelled) return;
       const Hls = module.default;
@@ -108,21 +127,22 @@ export function HlsPlayer({ src, onError }: HlsPlayerProps) {
           //
           // Low-latency mode asks the player to sit right on the edge, which
           // means every hiccup upstream is a stall on the screen. The player
-          // starts about a minute behind the edge instead and keeps a real
-          // buffer - that buffer is what turns "the picture freezes" into
-          // "the picture keeps playing". Being a minute behind the official
-          // broadcast is the price of never freezing, and it is a price the
-          // viewer has said they are glad to pay.
+          // starts inside the media window that actually exists. The target
+          // grows toward seventy-five seconds as prefetch deepens the window;
+          // a cold three-segment playlist is never asked to contain a minute.
           lowLatencyMode: false,
           backBufferLength: 60,
           maxBufferLength: 90,
           maxMaxBufferLength: 240,
-          liveSyncDurationCount: 10,
+          startPosition: -1,
+          liveSyncDurationCount: 3,
+          liveSyncOnStallIncrease: 0,
+          maxLiveSyncPlaybackRate: 1,
           // There is deliberately no liveMaxLatencyDuration here. A limit
           // makes the player seek to the edge whenever the lag grows past it,
-          // and a seek throws the whole buffer away - that is the sound of
-          // the picture freezing. Without one, the player simply plays on
-          // through whatever happens upstream.
+          // and a seek throws the whole buffer away. Playback-rate catch-up
+          // and stall-based target changes are disabled for the same reason:
+          // the chosen delay stays put and the player simply plays on.
           // The next fragment is fetched while the current one is still
           // playing, so the buffer never runs down to nothing.
           startFragPrefetch: true,
@@ -133,14 +153,14 @@ export function HlsPlayer({ src, onError }: HlsPlayerProps) {
         hlsRef.current = hls;
 
         let manifestReady = false;
+        let openingWindowRead = false;
         hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
           if (cancelled) return;
           manifestReady = true;
           setLevels(data.levels.map((level) => ({ height: level.height, bitrate: level.bitrate })));
-          void video.play().catch(() => {
-            if (!cancelled) setStatus('paused');
-          });
+          playWhenBuffered();
         });
+        hls.on(Hls.Events.FRAG_BUFFERED, playWhenBuffered);
 
         hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
           if (cancelled) return;
@@ -148,7 +168,19 @@ export function HlsPlayer({ src, onError }: HlsPlayerProps) {
         });
 
         hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
-          if (!cancelled) setLive(data.details.live);
+          if (cancelled) return;
+          setLive(data.details.live);
+          const target = data.details.targetduration || DEFAULT_TARGET_SECONDS;
+          if (!openingWindowRead) {
+            openingWindowRead = true;
+            startupBufferRef.current = startupBufferSeconds(data.details.totalduration, target);
+          }
+          // The reserve grows behind the opening window. Its growth must not
+          // move the first-play threshold away every time another segment is
+          // buffered; only the steady-state live-sync target keeps growing.
+          // Keep the desired steady-state delay without seeking a cold player
+          // seventy-five seconds into a playlist that is only seconds long.
+          hls.config.liveSyncDuration = liveSyncSeconds(data.details.totalduration, target);
         });
 
         // A dead source used to sit behind the spinner forever: startLoad()
@@ -189,6 +221,7 @@ export function HlsPlayer({ src, onError }: HlsPlayerProps) {
 
       if (video.canPlayType('application/vnd.apple.mpegurl')) {
         video.src = src;
+        playWhenBuffered();
         return;
       }
 
@@ -201,6 +234,7 @@ export function HlsPlayer({ src, onError }: HlsPlayerProps) {
 
     return () => {
       cancelled = true;
+      playWhenBufferedRef.current = () => undefined;
       hlsRef.current?.destroy();
       hlsRef.current = null;
     };
@@ -338,9 +372,10 @@ export function HlsPlayer({ src, onError }: HlsPlayerProps) {
   const togglePlay = React.useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
-    if (video.paused) void video.play();
-    else video.pause();
-  }, []);
+    if (!video.paused) video.pause();
+    else if (started) void video.play();
+    else playWhenBufferedRef.current();
+  }, [started]);
 
   const selectLevel = React.useCallback((index: number) => {
     const hls = hlsRef.current;
@@ -373,6 +408,8 @@ export function HlsPlayer({ src, onError }: HlsPlayerProps) {
   // The player is running even while the feed hiccups: the cursor must not
   // come back just because the picture paused for a moment.
   const running = started && status !== 'paused' && status !== 'error';
+  const starting = status === 'loading' && !started;
+  const showControls = controlsVisible && !starting;
 
   return (
     <div
@@ -400,7 +437,6 @@ export function HlsPlayer({ src, onError }: HlsPlayerProps) {
       <video
         ref={videoRef}
         playsInline
-        autoPlay
         className="h-full w-full bg-black object-contain"
         onClick={togglePlay}
         onPlaying={() => {
@@ -413,10 +449,9 @@ export function HlsPlayer({ src, onError }: HlsPlayerProps) {
           setStatus('paused');
         }}
         onWaiting={noteStall}
-        onCanPlay={(event) => {
+        onCanPlay={() => {
           clearStallTimer();
-          const paused = event.currentTarget.paused;
-          setStatus((value) => (value === 'loading' ? (paused ? 'paused' : 'playing') : value));
+          playWhenBufferedRef.current();
         }}
         onLoadedMetadata={(event) => setDuration(event.currentTarget.duration)}
         onTimeUpdate={(event) => {
@@ -437,12 +472,24 @@ export function HlsPlayer({ src, onError }: HlsPlayerProps) {
             <Loader2 className="h-7 w-7 animate-spin text-live-400/70" />
           </div>
         ) : (
-          <div className="pointer-events-none absolute inset-0 grid place-items-center">
-            <div className="flex flex-col items-center gap-3 rounded-md border border-edge bg-void-950 px-5 py-4">
-              <Loader2 className="h-7 w-7 animate-spin text-live-400" />
-              <p className="text-xs uppercase tracking-[0.24em] text-ink-400">Locking feed</p>
+          <>
+            {fixture ? (
+              <MatchLoadingBackdrop
+                title={fixture.title}
+                category={fixture.category}
+                home={fixture.home}
+                away={fixture.away}
+              />
+            ) : (
+              <div className="pointer-events-none absolute inset-0 bg-black" />
+            )}
+            <div className="pointer-events-none absolute inset-x-0 bottom-5 flex justify-center">
+              <div className="flex items-center gap-3 rounded-md border border-edge bg-void-950 px-5 py-3">
+                <Loader2 className="h-5 w-5 animate-spin text-live-400" />
+                <p className="text-[10px] uppercase tracking-[0.24em] text-ink-400">Locking feed</p>
+              </div>
             </div>
-          </div>
+          </>
         )
       ) : null}
 
@@ -465,14 +512,14 @@ export function HlsPlayer({ src, onError }: HlsPlayerProps) {
       <div
         className={cn(
           'pointer-events-none absolute inset-x-0 bottom-0 z-10 border-t border-edge bg-void-950 p-3 transition-all duration-300',
-          controlsVisible ? 'translate-y-0 opacity-100' : 'translate-y-1 opacity-0',
-          '[@media(hover:none)]:translate-y-0 [@media(hover:none)]:opacity-100',
+          showControls ? 'translate-y-0 opacity-100' : 'translate-y-1 opacity-0',
+          showControls && '[@media(hover:none)]:translate-y-0 [@media(hover:none)]:opacity-100',
         )}
         onMouseUpCapture={releaseMouseFocus}
         onFocus={handleBarFocus}
         onBlur={handleBarBlur}
       >
-        <div className={cn('space-y-2', controlsVisible ? 'pointer-events-auto' : 'pointer-events-none')}>
+        <div className={cn('space-y-2', showControls ? 'pointer-events-auto' : 'pointer-events-none')}>
           <div
             className={cn('relative h-1.5 w-full rounded-full bg-void-700', !live && 'cursor-pointer')}
             onClick={(event) => {

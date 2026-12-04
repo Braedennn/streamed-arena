@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#08090c">
+  <title>Streamed Arena TV</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; background: #08090c; color: #fff; font-family: Arial, sans-serif; }
+    body { display: grid; place-items: center; }
+    main { display: grid; justify-items: center; gap: 24px; padding: 40px; text-align: center; }
+    h1 { margin: 0; font-size: 30px; letter-spacing: .16em; }
+    .spinner { width: 42px; height: 42px; border: 3px solid #252832; border-top-color: #c7f542; border-radius: 50%; animation: spin .8s linear infinite; }
+    p { margin: 0; color: #9699a3; font-size: 16px; line-height: 1.5; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>STREAMED ARENA</h1>
+    <div class="spinner" aria-hidden="true"></div>
+    <p id="status">Starting the on-device server…</p>
+  </main>
+  <script>
+    const target = 'http://127.0.0.1:3000/tv';
+    const status = document.getElementById('status');
+    const started = Date.now();
+    let checking = false;
+
+    async function checkServer() {
+      if (checking) return;
+      checking = true;
+      try {
+        await fetch(target, { mode: 'no-cors', cache: 'no-store' });
+        status.textContent = 'Opening the arena…';
+        window.location.replace(target);
+        return;
+      } catch (_) {
+        const elapsed = Date.now() - started;
+        if (elapsed > 20000) {
+          status.textContent = 'Preparing the local scrapers and media server. First launch can take a little longer…';
+        }
+        window.setTimeout(() => {
+          checking = false;
+          checkServer();
+        }, 400);
+      }
+    }
+
+    checkServer();
+  </script>
+</body>
+</html>

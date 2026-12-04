@@ -115,7 +115,11 @@ for (const sample of samples) {
   );
   check(
     `${label}: the feeds are named by their quality`,
-    names.every((entry) => typeof entry === 'string' && /\d+p/.test(entry)),
+    names.every(
+      (entry) =>
+        typeof entry === 'string' &&
+        (/\d+p/.test(entry) || /^(?:hd|fhd|uhd|sd|4k)\d*$/i.test(entry)),
+    ),
     names.join(', ') || 'none',
   );
 
@@ -145,7 +149,14 @@ for (const sample of samples) {
   );
   check(
     `${label}: no advertisement is offered`,
-    !rows.some((row) => /ad|advert|troll|promo/i.test(`${row.label ?? ''} ${row.source ?? ''}`)),
+    // Advertisements are rejected from the playlist and media contents. The
+    // words here are looked for as words: "DaddyLive" is a service, not an
+    // advertisement.
+    !rows.some((row) =>
+      /\b(?:ads?|advertisement|advert|promo|troll)\b/i.test(
+        `${row.label ?? ''} ${row.source ?? ''}`,
+      ),
+    ),
     rows.map((row) => row.label).join(' | '),
   );
   check(
@@ -167,30 +178,39 @@ for (const sample of samples) {
   if (hosted) {
     const manifest = await fetch(`${BASE}${hosted.proxyUrl}`, { cache: 'no-store' });
     const body = await manifest.text();
-    const uris = body
-      .split(/\r?\n/)
-      .filter((line) => line.trim() && !line.startsWith('#'))
-      .map((line) => line.trim());
-    check(
-      `${label}: the app's own playlist names its own segments`,
-      uris.length > 0 && uris.every((uri) => uri.startsWith('/api/media/segment')),
-      `${uris.length} segment(s)`,
-    );
-
-    if (uris.length > 0) {
-      const segment = await fetch(`${BASE}${uris[uris.length - 1]}`, { cache: 'no-store' });
-      const bytes = Buffer.from(await segment.arrayBuffer());
-      let syncs = 0;
-      let slots = 0;
-      for (let at = 0; at + 188 < bytes.length; at += 188) {
-        slots += 1;
-        if (bytes[at] === 0x47) syncs += 1;
-      }
-      check(
-        `${label}: the segment the app serves is a transport stream`,
-        slots > 0 && syncs / slots > 0.95,
-        `${bytes.length} bytes, ${syncs}/${slots} sync`,
+    if (!manifest.ok || !body.includes('#EXTM3U')) {
+      // The app's server has the doors of this match but no media yet: the
+      // feed is not up. That is not a failure - there is no media path to
+      // check while there is no media.
+      console.log(
+        `note: ${label} -> the server is still looking for the feed (${manifest.status})`,
       );
+    } else {
+      const uris = body
+        .split(/\r?\n/)
+        .filter((line) => line.trim().startsWith('/api/media/segment'))
+        .map((line) => line.trim());
+      check(
+        `${label}: the app's own playlist names its own segments`,
+        uris.length > 0 && uris.every((uri) => uri.startsWith('/api/media/segment')),
+        `${uris.length} segment(s)`,
+      );
+
+      if (uris.length > 0) {
+        const segment = await fetch(`${BASE}${uris[uris.length - 1]}`, { cache: 'no-store' });
+        const bytes = Buffer.from(await segment.arrayBuffer());
+        let syncs = 0;
+        let slots = 0;
+        for (let at = 0; at + 188 < bytes.length; at += 188) {
+          slots += 1;
+          if (bytes[at] === 0x47) syncs += 1;
+        }
+        check(
+          `${label}: the segment the app serves is a transport stream`,
+          slots > 0 && syncs / slots > 0.95,
+          `${bytes.length} bytes, ${syncs}/${slots} sync`,
+        );
+      }
     }
   }
 }

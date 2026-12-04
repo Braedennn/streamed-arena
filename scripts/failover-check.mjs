@@ -145,6 +145,17 @@ check(
   dropped.reading !== status.reading,
   `${status.reading} -> ${dropped.reading}`,
 );
+const overlapping = await (
+  await fetch(`${BASE}/api/media/status?channel=${encodeURIComponent(channelId)}&drop=current`, {
+    method: 'POST',
+  })
+).json();
+check('an immediate overlapping failover is held back', overlapping.moved === false, `moved=${overlapping.moved}`);
+check(
+  'a held-back failover does not reject the replacement',
+  overlapping.reading === dropped.reading && !overlapping.upstream.find((entry) => entry.serverId === dropped.reading)?.dead,
+  String(overlapping.reading),
+);
 
 // The window keeps moving, and the number the player tracks it by does not
 // jump: a jump is what makes a player throw its buffer away.

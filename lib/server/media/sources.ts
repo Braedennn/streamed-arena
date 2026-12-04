@@ -37,6 +37,10 @@
 // "strict" turns the app away from every outside service: the board comes
 // from the scoreboards the app reads itself, the feed comes from the
 // broadcaster's own pages, and the sources are the user's own.
+//
+// "scrapers_only" keeps STRMfree as the primary service, closes the PPV API,
+// and retains the mirror schedule and direct carriers as failover
+// (see lib/server/mode.ts).
 
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -89,6 +93,15 @@ export interface PersonalSourcesConfig {
    * from the broadcaster's own pages, and the sources are the user's own.
    */
   readonly strict?: boolean;
+  /**
+   * The app's own scraping, and nothing else.
+   *
+   * The provider APIs are the doors the app reads when nothing it scraped is
+   * playing. This closes them: the mirror's schedule, the PPV pages and the
+   * broadcaster's carrier pages are the whole way in, and a match they cannot
+   * serve is said to be unservable rather than quietly handed to an API.
+   */
+  readonly scrapers_only?: boolean;
 }
 
 /** Where the setting came from. */
@@ -106,6 +119,7 @@ interface RawConfig {
   readonly referer?: unknown;
   readonly label?: unknown;
   readonly strict?: unknown;
+  readonly scrapers_only?: unknown;
 }
 
 /** A stream key is a name - never a path, never a command. */
@@ -180,6 +194,7 @@ export function normalizePersonalSources(raw: RawConfig | null): PersonalSources
     referer,
     label,
     strict: raw.strict === true,
+    scrapers_only: raw.scrapers_only === true,
   };
 }
 

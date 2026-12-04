@@ -23,6 +23,7 @@ import { upstreamText } from '@/lib/server/upstream';
 import { strictMode } from '@/lib/server/mode';
 import { boardCategories, boardWindow, espnBoard, type EspnBoardGame } from '@/lib/server/board';
 import { sameTeam } from '@/lib/espn';
+import { providerMayMarkLive } from '@/lib/live-status';
 import { sourceUrls } from '@/lib/sources';
 import { splitTitle } from '@/lib/utils';
 import { resolveMatchSources, type ResolvedSource } from '@/lib/server/sources/resolve';
@@ -50,8 +51,36 @@ const CACHE_TTL_MS = 4_000;
  * four things at once reads the providers once, not four times.
  */
 const BOARD_TTL_MS = 10_000;
+const BOARD_SOURCE_DEADLINE_MS = 12_000;
 const CATEGORY_TTL_MS = 30_000;
 const CACHE = new Map<string, { at: number; body: string }>();
+const BOARD_PENDING = new Map<string, Promise<string | null>>();
+
+/** One cold board build, shared by every window asking for the same board. */
+function boardBody(category: string | null, search: string): Promise<string | null> {
+  const key = `streams${search}`;
+  const running = BOARD_PENDING.get(key);
+  if (running) return running;
+  const providerWork = providerBoardStreams();
+  const scoreboardWork = espnBoard(category ? [category] : undefined);
+  const work = mergeBoards(category, providerWork, scoreboardWork)
+    .then(({ complete, ...merged }) => {
+      const cached = CACHE.get(key);
+      // A timed-out board must not replace a useful answer with an empty one.
+      if (!complete && merged.streams.length === 0 && !cached) return null;
+      const body = JSON.stringify(scrub(merged));
+      if (complete || !cached) CACHE.set(key, { at: Date.now(), body });
+      return body;
+    })
+    .catch(() => null);
+  BOARD_PENDING.set(key, work);
+  // The response has a deadline; the upstream reads do not. Keep the flight
+  // shared until they really settle, then let the next poll use their caches.
+  void Promise.allSettled([providerWork, scoreboardWork]).then(() => {
+    if (BOARD_PENDING.get(key) === work) BOARD_PENDING.delete(key);
+  });
+  return work;
+}
 
 /** How long an answer of this path is reused. */
 function cacheTtl(path: string): number {
@@ -139,12 +168,15 @@ export async function GET(
   // than a board with one service fewer.
   if (path === 'streams') {
     const category = new URLSearchParams(search).get('category');
-    const merged = await mergeBoards(category);
-    if (merged) {
-      const body = JSON.stringify(scrub(merged));
-      CACHE.set(path + search, { at: Date.now(), body });
-      return json(body);
+    // A stale board is more useful than a loading screen while the upstreams
+    // are slow. Refresh it in the background; cold callers share one build.
+    if (cached) {
+      void boardBody(category, search);
+      return json(cached.body);
     }
+    const body = await boardBody(category, search);
+    if (body) return json(body);
+    return Response.json({ error: 'the match board is still loading' }, { status: 503 });
   }
 
   // The categories: the app's own, and the ones the providers publish.
@@ -544,18 +576,46 @@ function liveOf(stream: ProviderStream): boolean {
   return sourceUrls(stream.live_sources).length > 0;
 }
 
-async function mergeBoards(
-  category?: string | null,
-): Promise<{ count: number; streams: ProviderStream[] } | null> {
-  let providerRows: { providerId: string; stream: ProviderStream }[] = [];
+interface BoardSourceAnswer<T> {
+  readonly value: T;
+  /** False when the source failed or is still working past the response deadline. */
+  readonly complete: boolean;
+}
+
+/** A source gets a bounded share of the board's time, not the whole request. */
+async function withinBoardDeadline<T>(work: Promise<T>, fallback: T): Promise<BoardSourceAnswer<T>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const answered = work.then(
+    (value) => ({ value, complete: true }),
+    () => ({ value: fallback, complete: false }),
+  );
   try {
-    providerRows = (await providerBoardStreams()).map((row) => ({
-      providerId: row.providerId,
-      stream: providerStreamOf(row),
-    }));
-  } catch {
-    providerRows = [];
+    return await Promise.race([
+      answered,
+      new Promise<BoardSourceAnswer<T>>((resolve) => {
+        timer = setTimeout(() => resolve({ value: fallback, complete: false }), BOARD_SOURCE_DEADLINE_MS);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
+}
+
+async function mergeBoards(
+  category: string | null | undefined,
+  providerWork: Promise<ProviderBoardStream[]>,
+  scoreboardWork: Promise<EspnBoardGame[]>,
+): Promise<{ count: number; streams: ProviderStream[]; complete: boolean }> {
+  // These boards are independent. Reading them together keeps a slow mirror
+  // and a slow scoreboard from adding their whole waits to every cold start.
+  const [providerBoard, scoreboard] = await Promise.all([
+    withinBoardDeadline(providerWork, []),
+    withinBoardDeadline(scoreboardWork, []),
+  ]);
+  let providerRows: { providerId: string; stream: ProviderStream }[] = providerBoard.value.map((row) => ({
+    providerId: row.providerId,
+    stream: providerStreamOf(row),
+  }));
 
   if (category) {
     const wanted = canonicalCategory(category);
@@ -570,12 +630,7 @@ async function mergeBoards(
     (row) => !NOT_A_SPORT.has((row.stream.category ?? '').trim().toLowerCase()),
   );
 
-  let games: EspnBoardGame[] = [];
-  try {
-    games = boardWindow(await espnBoard(category ? [category] : undefined));
-  } catch {
-    games = [];
-  }
+  const games = boardWindow(scoreboard.value);
 
   // The app's own rows, and what the providers said about each of them.
   const ownRows = new Map<string, { game: EspnBoardGame; live: boolean }>();
@@ -588,10 +643,10 @@ async function mergeBoards(
     const game = gameOfRow(row.stream, games);
     if (game) {
       // The app's own board knows this match: its row is the one that is
-      // shown, and the provider's "on air" is kept - a provider often knows
-      // a game has started before the scoreboard does.
+      // shown. A provider can notice a start before the scoreboard does, but
+      // it cannot move a future-dated ESPN fixture into the live rail.
       const entry = ownRows.get(game.id);
-      if (entry) entry.live = entry.live || liveOf(row.stream);
+      if (entry && providerMayMarkLive(game)) entry.live = entry.live || liveOf(row.stream);
       continue;
     }
     // A game the scoreboards do not carry: one row for it as well, even when
@@ -638,7 +693,11 @@ async function mergeBoards(
     requestFeedCount(key);
   }
 
-  return { count: streams.length, streams };
+  return {
+    count: streams.length,
+    streams,
+    complete: providerBoard.complete && scoreboard.complete,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -723,7 +782,10 @@ function ownQualities(
     }
     used.add(name);
     sources.push(name);
-    live.push(name);
+    // A feed that has not answered yet is not on air: the provider may not
+    // have switched the match on. It is a feed of the match all the same -
+    // the app is reading it - but it is not live yet.
+    if (!source.unmeasured) live.push(name);
   }
 
   return { sources, live };

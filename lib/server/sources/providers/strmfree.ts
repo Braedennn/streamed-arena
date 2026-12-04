@@ -12,11 +12,9 @@
 import {
   providerBoardEntries,
   providerFeeds,
-  publishedProviderFeeds,
-  publishedProviderFeedsFromBoard,
 } from '@/lib/server/streamfree';
 import { isChannelRow } from './channels';
-import type { ProviderApi, ProviderEvent, ProviderFeed, PublishedFeed } from './types';
+import type { ProviderApi, ProviderEvent, ProviderFeed } from './types';
 
 /** The provider's sports, in the app's own words. */
 const CATEGORY_MAP: Record<string, string> = {
@@ -55,7 +53,17 @@ export const strmfreeApi: ProviderApi = {
         network: '',
         startsAt: entry.matchTimestamp,
         endsAt: 0,
-        live: entry.live || entry.viewers > 0,
+        /*
+         * On air means the provider says the match is on.
+         *
+         * The number of people watching the provider's page is not that: a
+         * match that starts at noon has three people on its page an hour
+         * before the kick-off, and a board that calls that "live now" puts a
+         * game that has not begun in front of the user as though it were
+         * running. The provider's own flag is the answer, and a match it does
+         * not flag is a match that is not on.
+         */
+        live: entry.live,
         teams,
       });
     }
@@ -72,24 +80,5 @@ export const strmfreeApi: ProviderApi = {
       playerUrl: null,
       referers: view.referers,
     }));
-  },
-
-  /**
-   * What the provider publishes for the match, from its own list.
-   *
-   * The board the app has already read names the doors of the matches that
-   * are on, so the number is answered from there - without asking the
-   * provider about this match a second time. When the board does not name
-   * any door for the match, the provider is asked directly.
-   *
-   * Nothing is opened either way: no page, no token, no segment.
-   */
-  async publishedFeeds(event: ProviderEvent): Promise<PublishedFeed[]> {
-    const fromBoard = await publishedProviderFeedsFromBoard(event.id);
-    if (fromBoard.length > 0) {
-      return fromBoard.map((view) => ({ key: view.key, quality: view.quality }));
-    }
-    const views = await publishedProviderFeeds(event.id);
-    return views.map((view) => ({ key: view.key, quality: view.quality }));
   },
 };

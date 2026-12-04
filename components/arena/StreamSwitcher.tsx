@@ -23,6 +23,8 @@ interface StreamSwitcherProps {
   state: 'ready' | 'waiting' | 'unknown' | 'refused';
   /** The services this match can be served from. */
   services?: readonly ServerService[];
+  /** Bounded startup outcome when no playable feed was found. */
+  detail?: string | null;
   /** The service the user picked, or "auto" when the app decides. */
   choice?: string;
   /** Picks the service this match is served from. */
@@ -41,6 +43,7 @@ export function StreamSwitcher({
   server,
   loading,
   state,
+  detail = null,
   services = [],
   choice = 'auto',
   onChoose,
@@ -135,7 +138,7 @@ export function StreamSwitcher({
               : state === 'waiting'
                 ? 'The feed has not started yet. The app’s own server hosts it the moment there is media — no reload needed.'
                 : state === 'unknown'
-                  ? 'The app’s own server is looking for this feed. It hosts the match itself: as soon as there is media, the app serves it from its own disk.'
+                  ? (detail ?? 'The app’s own server is looking for this feed. It hosts the match itself: as soon as there is media, the app serves it from its own disk.')
                   : 'The app’s own server has nothing to serve yet.'}
           </p>
         )}
@@ -170,7 +173,7 @@ function ServiceChoice({
   const active = choice && choice !== 'auto' ? choice : 'auto';
   return (
     <div>
-      <BlockLabel label="Source" hint={active === 'auto' ? 'automatic' : undefined} />
+      <BlockLabel label="Source" hint={active === 'auto' ? 'scraping' : undefined} />
       <div className="flex flex-wrap gap-1.5">
         <ServiceChip
           label="Auto"
@@ -180,7 +183,7 @@ function ServiceChoice({
         {services.map((service) => (
           <ServiceChip
             key={service.id}
-            label={service.label}
+            label={service.hdAvailable ? `${service.label} · HD available` : service.label}
             active={active === service.id}
             onClick={() => onChoose(service.id)}
           />

@@ -11,7 +11,7 @@
 import {
   ensureChannel,
   getChannel,
-  MIN_PUBLISHED_SEGMENTS,
+  INITIAL_PUBLISHED_SEGMENTS,
   parseChannelId,
   publishableWindow,
   touchChannel,
@@ -31,6 +31,8 @@ const CHANNEL = /^[a-zA-Z0-9._-]{1,160}$/;
  * told "too late" retries, and the retry costs more than the wait.
  */
 const WARMUP_WAIT_MS = 8_000;
+/** The whole cold-start attempt is finite, across every concurrent retry. */
+const STARTUP_DEADLINE_MS = 20_000;
 const POLL_MS = 150;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -70,21 +72,35 @@ export async function GET(request: Request) {
   // The first request waits for the server to fetch the first segments. That
   // is the price of the server being the provider: the media has to be on
   // the disk before it can be served.
-  const deadline = Date.now() + WARMUP_WAIT_MS;
+  const deadline = Math.min(Date.now() + WARMUP_WAIT_MS, channel.createdAt + STARTUP_DEADLINE_MS);
   let window = publishableWindow(channel);
-  while (window.length < MIN_PUBLISHED_SEGMENTS && Date.now() < deadline) {
+  // Only the first playlist waits for a reserve. An established player needs
+  // every reload answered promptly; holding its reload for eight seconds to
+  // refill a short window would create the stall this warmup is preventing.
+  while (
+    channel.nextPublishSequence === 0 &&
+    window.length < INITIAL_PUBLISHED_SEGMENTS &&
+    Date.now() < deadline
+  ) {
     await sleep(POLL_MS);
     window = publishableWindow(channel);
   }
 
   if (window.length === 0) {
+    const expired = Date.now() - channel.createdAt >= STARTUP_DEADLINE_MS;
+    if (expired) channel.state = 'error';
     return Response.json(
       {
-        error: 'the personal server is still warming up',
+        error: expired
+          ? 'no provider delivered playable media before the startup deadline'
+          : 'the personal server is still warming up',
         state: channel.state,
         detail: channel.lastError,
       },
-      { status: 503 },
+      {
+        status: expired ? 504 : 503,
+        headers: expired ? undefined : { 'retry-after': '1' },
+      },
     );
   }
 

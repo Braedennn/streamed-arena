@@ -17,12 +17,14 @@ import http2 from 'node:http2';
 import zlib from 'node:zlib';
 import { Readable } from 'node:stream';
 import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
+import { safeExternalUrl } from '@/lib/server/outbound';
 import {
   isBrowserDoor,
   movedAddress,
   noteBrowserDoor,
   pageForAddress,
   resolverFetch,
+  resolverMediaFetch,
   resolverResolve,
   type RelayedResponse,
 } from '@/lib/server/resolver';
@@ -102,6 +104,8 @@ export interface UpstreamOptions {
   readonly retries?: number;
   /** Aborts the request when the caller goes away. */
   readonly signal?: AbortSignal;
+  /** Reject local/private provider-supplied addresses, including redirect targets. */
+  readonly guardExternal?: boolean;
 }
 
 export interface UpstreamTextResult {
@@ -135,6 +139,12 @@ export interface UpstreamStreamResult {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Drains an answer whose body is not used without leaving a reset unhandled. */
+function drain(response: IncomingMessage): void {
+  response.on('error', () => undefined);
+  response.resume();
+}
 
 /**
  * One HTTP/2 session per origin, kept warm between requests.
@@ -230,7 +240,10 @@ function requestOnceH2(url: URL, options: UpstreamOptions): Promise<IncomingMess
 
     let settled = false;
     const fail = (error: Error) => {
-      if (settled) return;
+      if (settled) {
+        request.close();
+        return;
+      }
       settled = true;
       request.close();
       reject(error);
@@ -296,6 +309,15 @@ function h1ify(headers: IncomingHttpHeaders & { [key: string]: string | string[]
 const RELAY_TIMEOUT_MS = Number(process.env.ARENA_RELAY_TIMEOUT_MS ?? 15_000);
 
 /**
+ * How long a segment of a browser door is given to travel.
+ *
+ * A segment is megabytes, not kilobytes, and it is fetched every few seconds
+ * all match long - the answer has to be bounded like any other read, but the
+ * bound is generous enough for a cold edge.
+ */
+const MEDIA_RELAY_TIMEOUT_MS = Number(process.env.ARENA_RELAY_MEDIA_TIMEOUT_MS ?? 20_000);
+
+/**
  * Reads a refused address again, under a token that is alive.
  *
  * The token in an address of this door expires. When it does, the address is
@@ -336,10 +358,19 @@ async function readMoved(
   return answered;
 }
 
-async function requestOnceRelay(url: URL, options: UpstreamOptions): Promise<IncomingMessage> {
-  const first = await resolverFetch(url.toString(), {
-    timeoutMs: Math.max(options.timeoutMs ?? 0, RELAY_TIMEOUT_MS),
-  });
+async function requestOnceRelay(
+  url: URL,
+  options: UpstreamOptions,
+  kind: 'playlist' | 'media' = 'playlist',
+): Promise<IncomingMessage> {
+  const timeoutMs = Math.max(options.timeoutMs ?? 0, kind === 'media' ? MEDIA_RELAY_TIMEOUT_MS : RELAY_TIMEOUT_MS);
+  const first =
+    kind === 'media'
+      ? await resolverMediaFetch(url.toString(), {
+          timeoutMs,
+          referer: options.headers?.referer ?? options.headers?.Referer,
+        })
+      : await resolverFetch(url.toString(), { timeoutMs });
   if (!first) {
     throw new UpstreamError('the browser door did not answer');
   }
@@ -378,18 +409,29 @@ async function requestOnceRelay(url: URL, options: UpstreamOptions): Promise<Inc
 /**
  * Is this address a playlist?
  *
- * The browser reads the playlists of that door and nothing else. The media
- * itself is fetched by the app's own server - the door does not mind that,
- * and the browser refuses an address that is not a playlist, so sending the
- * media there would lose the feed that was working.
+ * The browser reads the playlists of that door - and its segments, when the
+ * door refuses the plain client for those as well. The relay is offered the
+ * addresses of the door the app already knows: a playlist, or a piece of the
+ * media behind one. Anything else on the host is read the plain way.
  */
 function isPlaylistAddress(url: URL): boolean {
   return /\.m3u8(?:\?|$)/i.test(`${url.pathname}${url.search}`);
 }
 
+/** Is this address a piece of the media behind a door's playlist? */
+function isSegmentAddress(url: URL): boolean {
+  const path = `${url.pathname}${url.search}`;
+  return (
+    /\.(?:ts|m4s|mp4|webm|aac|js)(?:\?|$)/i.test(path) || /~tplv[^/]*\.image(?:\?|$)/i.test(path)
+  );
+}
+
 function requestOnce(url: URL, options: UpstreamOptions): Promise<IncomingMessage> {
   if (isH2Host(url)) return requestOnceH2(url, options);
-  if (isBrowserDoor(url) && isPlaylistAddress(url)) return requestOnceRelay(url, options);
+  if (isBrowserDoor(url)) {
+    if (isPlaylistAddress(url)) return requestOnceRelay(url, options, 'playlist');
+    if (isSegmentAddress(url)) return requestOnceRelay(url, options, 'media');
+  }
 
   return new Promise<IncomingMessage>((resolve, reject) => {
     const transport = url.protocol === 'http:' ? http : https;
@@ -410,11 +452,20 @@ function requestOnce(url: URL, options: UpstreamOptions): Promise<IncomingMessag
 
     let settled = false;
     const fail = (error: Error) => {
-      if (settled) return;
+      if (settled) {
+        // Headers settling the promise must not make a later abort a no-op:
+        // the response body still belongs to this request and has to stop.
+        request.destroy(error);
+        return;
+      }
       settled = true;
       request.destroy();
       reject(error);
     };
+
+    // An already-aborted retry is destroyed below. Its reset is asynchronous,
+    // so the listener must exist before any abort or timeout path can run.
+    request.on('error', (error) => fail(error));
 
     request.setTimeout(timeoutMs, () => {
       fail(new UpstreamError(`upstream timed out after ${timeoutMs}ms`));
@@ -428,10 +479,9 @@ function requestOnce(url: URL, options: UpstreamOptions): Promise<IncomingMessag
       options.signal.addEventListener('abort', () => fail(new UpstreamError('aborted')), { once: true });
     }
 
-    request.on('error', (error) => fail(error));
     request.on('response', (response) => {
       if (settled) {
-        response.resume();
+        drain(response);
         return;
       }
       settled = true;
@@ -476,14 +526,23 @@ async function requestFollowingRedirects(
 ): Promise<IncomingMessage> {
   let current = url;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    if (options.guardExternal && !safeExternalUrl(current.toString())) {
+      throw new UpstreamError('blocked external address');
+    }
     const response = await requestWithRetry(current, options);
     const status = response.statusCode ?? 0;
     const location = response.headers.location;
     const redirect =
       status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
-    if (!location || !redirect) return response;
+    if (!location || !redirect) {
+      // Relative variants and segments belong to the final redirect target,
+      // not to the URL that merely led there. Preserve that base internally;
+      // the browser relay already supplies the same header for its answers.
+      if (!response.headers['x-arena-source']) response.headers['x-arena-source'] = current.toString();
+      return response;
+    }
 
-    response.resume();
+    drain(response);
     let next: URL;
     try {
       next = new URL(location, current);
@@ -492,7 +551,12 @@ async function requestFollowingRedirects(
     }
     current = next;
   }
-  return requestWithRetry(current, options);
+  if (options.guardExternal && !safeExternalUrl(current.toString())) {
+    throw new UpstreamError('blocked external address');
+  }
+  const response = await requestWithRetry(current, options);
+  if (!response.headers['x-arena-source']) response.headers['x-arena-source'] = current.toString();
+  return response;
 }
 
 function unpacked(response: IncomingMessage, body: Buffer): Buffer {
@@ -589,7 +653,7 @@ export async function upstreamHead(
   options: UpstreamOptions = {},
 ): Promise<UpstreamHeadResult> {
   const response = await requestFollowingRedirects(new URL(url), { ...options, method: 'HEAD' });
-  response.resume();
+  drain(response);
   return { status: response.statusCode ?? 0, headers: response.headers };
 }
 

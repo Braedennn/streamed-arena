@@ -7,11 +7,9 @@
 //
 // Two things are deliberately *not* done here:
 //
-//   - the segments are not marked as discontinuities. The upstream cuts them
-//     from a running stream and stamps them with their real timestamps, and
-//     hls.js closes the small gaps between them by itself. Marking them as
-//     discontinuities turns that off and the picture hitches at every
-//     boundary.
+//   - ordinary segment boundaries are not marked as discontinuities. Only a
+//     change of feed generation is marked: that is a new encoding timeline,
+//     and the decoder must not try to splice it into the old one silently.
 //   - the playlist is never allowed to go backwards. The upstream's live edge
 //     wobbles now and then, and a player that is handed an older playlist
 //     seeks back with it - which is the picture jumping backwards. The
@@ -243,8 +241,14 @@ export function parseVariants(body: string, baseUrl: string): PlaylistVariant[] 
     const line = lines[index]?.trim() ?? '';
     if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
 
-    const bandwidth = Number(line.match(/BANDWIDTH=(\d+)/)?.[1] ?? 0);
-    const resolution = line.match(/RESOLUTION=(\d+x\d+)/)?.[1] ?? '';
+    // BANDWIDTH is its own attribute: without the delimiter, the expression
+    // also matches the tail of AVERAGE-BANDWIDTH and reads the wrong number.
+    const bandwidth = Number(
+      line.match(/(?:^|[,:])BANDWIDTH=(\d+)/i)?.[1] ??
+        line.match(/(?:^|[,:])AVERAGE-BANDWIDTH=(\d+)/i)?.[1] ??
+        0,
+    );
+    const resolution = line.match(/(?:^|[,:])RESOLUTION=(\d+x\d+)/i)?.[1] ?? '';
 
     // The URI is on the next line that is not a tag.
     let uri = '';
@@ -284,17 +288,33 @@ export function qualityOf(resolution: string, bandwidth: number): string {
   return 'auto';
 }
 
+/** The picture height a variant describes, stated or inferred. */
+function heightOf(variant: PlaylistVariant): number {
+  const stated = Number(variant.resolution.split('x')[1] ?? 0);
+  if (Number.isFinite(stated) && stated > 0) return stated;
+  return Number.parseInt(qualityOf('', variant.bandwidth), 10) || 0;
+}
+
 /**
- * Picks the quality the app hosts.
+ * The qualities, sharpest first.
  *
- * The highest one is picked: the app fetches the media ahead of the player,
- * so the bandwidth of the feed costs the user nothing but their own line -
- * and the player can still ask for a lower one from the same server.
+ * Resolution leads. A 720p rendition with a higher advertised bitrate is
+ * still a 720p picture, and a missing bandwidth must not make playlist order
+ * choose SD over HD. Bitrate breaks a tie between two copies of one picture.
  */
+export function rankedVariants(
+  variants: readonly PlaylistVariant[],
+): PlaylistVariant[] {
+  return [...variants].sort(
+    (a, b) => heightOf(b) - heightOf(a) || b.bandwidth - a.bandwidth,
+  );
+}
+
+/** Picks the sharpest quality the app hosts. */
 export function bestVariant(
   variants: readonly PlaylistVariant[],
 ): PlaylistVariant | undefined {
-  return [...variants].sort((a, b) => b.bandwidth - a.bandwidth)[0];
+  return rankedVariants(variants)[0];
 }
 
 export interface LocalPlaylistOptions {
@@ -328,6 +348,11 @@ export function keyUrl(channelId: string, name: string): string {
   return `/api/media/key?channel=${encodeURIComponent(channelId)}&name=${encodeURIComponent(name)}`;
 }
 
+/** The feed generation encoded by withSegmentNames. */
+function generationOf(segment: HeldSegment): number {
+  return Number(/^-?\d+-(\d+)-/.exec(segment.name)?.[1] ?? 0);
+}
+
 /**
  * The playlist the personal server publishes.
  *
@@ -351,6 +376,13 @@ export function buildLocalPlaylist(options: LocalPlaylistOptions): string {
   const mediaSequence = typeof firstApp === 'number' ? firstApp : first ? first.sequence : options.mediaSequence;
   lines.push(`#EXT-X-MEDIA-SEQUENCE:${mediaSequence}`);
 
+  const firstGeneration = first ? generationOf(first) : 0;
+  const crossesGeneration = options.segments.some((segment) => generationOf(segment) !== firstGeneration);
+  if (firstGeneration > 0 || crossesGeneration) {
+    // Keep discontinuity numbering stable as older feeds leave the window.
+    lines.push(`#EXT-X-DISCONTINUITY-SEQUENCE:${firstGeneration}`);
+  }
+
   if (options.initName) {
     lines.push(`#EXT-X-MAP:URI="${segmentUrl(options.channelId, options.initName)}"`);
   }
@@ -361,7 +393,13 @@ export function buildLocalPlaylist(options: LocalPlaylistOptions): string {
     );
   }
 
+  let previousGeneration: number | null = null;
   for (const segment of options.segments) {
+    const generation = generationOf(segment);
+    if (previousGeneration !== null && generation !== previousGeneration) {
+      lines.push('#EXT-X-DISCONTINUITY');
+    }
+    previousGeneration = generation;
     if (segment.programDateTime) {
       lines.push(`#EXT-X-PROGRAM-DATE-TIME:${segment.programDateTime}`);
     }

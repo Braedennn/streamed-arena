@@ -15,6 +15,11 @@
 
 import { upstreamPeek, upstreamText } from '@/lib/server/upstream';
 import { looksLikeMedia } from '@/lib/server/media/format';
+import {
+  parseVariants,
+  qualityOf,
+  rankedVariants,
+} from '@/lib/server/media/playlist';
 
 const MANIFEST_TIMEOUT_MS = 6_000;
 const SEGMENT_TIMEOUT_MS = 4_000;
@@ -54,45 +59,17 @@ export interface DirectProbe {
   readonly reason: string;
 }
 
-interface Variant {
-  readonly url: string;
-  readonly bandwidth: number;
-  readonly resolution: string;
-}
-
-/** The quality a resolution amounts to. */
-function qualityOf(resolution: string, bandwidth: number): string {
-  const height = Number(resolution.split('x')[1] ?? 0);
-  if (height >= 2000) return '2160p';
-  if (height >= 1000) return '1080p';
-  if (height >= 700) return '720p';
-  if (height >= 500) return '540p';
-  if (bandwidth >= 4_000_000) return '1080p';
-  if (bandwidth >= 1_500_000) return '720p';
-  if (bandwidth >= 700_000) return '540p';
-  return 'auto';
-}
-
-/** Reads the variants out of a master playlist. */
-function variantsOf(body: string, baseUrl: string): Variant[] {
-  const variants: Variant[] = [];
-  const lines = body.split(/\r?\n/);
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]?.trim() ?? '';
-    if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
-    const bandwidth = Number(line.match(/BANDWIDTH=(\d+)/)?.[1] ?? 0);
-    const resolution = line.match(/RESOLUTION=(\d+x\d+)/)?.[1] ?? '';
-    const uri = lines[index + 1]?.trim() ?? '';
-    if (!uri || uri.startsWith('#')) continue;
-    let absolute: string;
-    try {
-      absolute = new URL(uri, baseUrl).toString();
-    } catch {
-      continue;
-    }
-    variants.push({ url: absolute, bandwidth, resolution });
-  }
-  return variants;
+/**
+ * True when the probe refused the feed because it is not the live game.
+ *
+ * A recording of a game that is over is not the match as it is being played,
+ * and it will not become the match later. Everything else the probe can say
+ * is about the door: it did not answer, it did not open, it has no segments
+ * yet. Those are the state of the door at that moment - the feed may well be
+ * the match, and it may well start answering a minute later.
+ */
+export function refusedByProbe(reason: string): boolean {
+  return reason === 'the feed is a recording, not a live feed';
 }
 
 interface Segment {
@@ -122,18 +99,32 @@ function segmentsOf(body: string, baseUrl: string): Segment[] {
   return segments;
 }
 
+interface ProbeOptions {
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly guardExternal?: boolean;
+  readonly signal?: AbortSignal;
+}
+
 async function fetchText(
   url: string,
   referers: readonly string[],
+  options: ProbeOptions = {},
 ): Promise<{ status: number; body: string; url: string } | null> {
   for (const referer of referers) {
     const headers: Record<string, string> = {
       accept: 'application/vnd.apple.mpegurl,application/x-mpegURL,*/*',
+      ...options.headers,
     };
     if (referer) headers.referer = referer;
     for (let attempt = 1; attempt <= DOOR_ATTEMPTS; attempt += 1) {
+      if (options.signal?.aborted) return null;
       try {
-        const response = await upstreamText(url, { headers, timeoutMs: MANIFEST_TIMEOUT_MS });
+        const response = await upstreamText(url, {
+          headers,
+          timeoutMs: MANIFEST_TIMEOUT_MS,
+          guardExternal: options.guardExternal,
+          signal: options.signal,
+        });
         if (response.status >= 200 && response.status < 300) {
           // The address the playlist was read from is not always the one
           // that was asked for: the browser reads it from the door's own book
@@ -169,14 +160,17 @@ async function measureAge(
   segmentUri: string,
   programDateTime: number | null,
   referers: readonly string[],
+  options: ProbeOptions,
 ): Promise<number> {
   if (programDateTime !== null) {
     return Math.max(0, (Date.now() - programDateTime) / 1000);
   }
   try {
     const peek = await upstreamPeek(segmentUri, 376, {
-      headers: { accept: '*/*', ...(referers[0] ? { referer: referers[0] } : {}) },
+      headers: { accept: '*/*', ...options.headers, ...(referers[0] ? { referer: referers[0] } : {}) },
       timeoutMs: SEGMENT_TIMEOUT_MS,
+      guardExternal: options.guardExternal,
+      signal: options.signal,
     });
     const stamp = peek.headers['last-modified'];
     if (typeof stamp === 'string') {
@@ -200,6 +194,7 @@ async function measureAge(
 export async function probeCandidate(
   manifestUrl: string,
   referers: readonly string[],
+  options: ProbeOptions = {},
 ): Promise<DirectProbe> {
   const started = Date.now();
   const failed = (reason: string): DirectProbe => ({
@@ -211,18 +206,26 @@ export async function probeCandidate(
     reason,
   });
 
-  const manifest = await fetchText(manifestUrl, referers);
-  if (!manifest) return failed('the feed did not answer');
+  const manifest = await fetchText(manifestUrl, referers, options);
+  if (!manifest) return failed(options.signal?.aborted ? 'the probe was cancelled' : 'the feed did not answer');
+  if (!manifest.body.includes('#EXTM3U')) return failed('the feed is not an HLS playlist');
 
-  // A master playlist: open the best quality and measure that.
+  // A master playlist: open the sharpest quality that actually answers. A
+  // broken 1080p variant must not hide a healthy 720p one, but a 720p variant
+  // with a bigger advertised bitrate must not be mistaken for a sharper one.
   let mediaUrl = manifest.url;
   let mediaBody = manifest.body;
-  const variants = variantsOf(manifest.body, manifest.url);
+  const variants = parseVariants(manifest.body, manifest.url);
+  let selectedVariant: (typeof variants)[number] | null = null;
   if (variants.length > 0) {
-    const ordered = [...variants].sort((a, b) => b.bandwidth - a.bandwidth);
-    const best = ordered[0];
-    if (!best) return failed('the feed has no quality');
-    const opened = await fetchText(best.url, referers);
+    let opened: { status: number; body: string; url: string } | null = null;
+    for (const variant of rankedVariants(variants).slice(0, 3)) {
+      const candidate = await fetchText(variant.uri, referers, options);
+      if (!candidate || !candidate.body.includes('#EXTM3U') || segmentsOf(candidate.body, candidate.url).length === 0) continue;
+      opened = candidate;
+      selectedVariant = variant;
+      break;
+    }
     if (!opened) return failed('the feed did not open');
     mediaUrl = opened.url;
     mediaBody = opened.body;
@@ -249,10 +252,13 @@ export async function probeCandidate(
   // a feed.
   const segmentPlays = async (segment: Segment): Promise<boolean> => {
     for (let attempt = 1; attempt <= DOOR_ATTEMPTS; attempt += 1) {
+      if (options.signal?.aborted) return false;
       try {
         const peek = await upstreamPeek(segment.uri, 376, {
-          headers: { accept: '*/*', ...(referers[0] ? { referer: referers[0] } : {}) },
+          headers: { accept: '*/*', ...options.headers, ...(referers[0] ? { referer: referers[0] } : {}) },
           timeoutMs: SEGMENT_TIMEOUT_MS,
+          guardExternal: options.guardExternal,
+          signal: options.signal,
         });
         if (peek.status >= 200 && peek.status < 300) return looksLikeMedia(peek.head);
       } catch {
@@ -270,15 +276,23 @@ export async function probeCandidate(
     newest = previous;
   }
 
-  const edgeAgeSeconds = await measureAge(newest.uri, newest.programDateTime, referers);
+  const edgeAgeSeconds = await measureAge(newest.uri, newest.programDateTime, referers, options);
   const mediaSequence = Number(mediaBody.match(/EXT-X-MEDIA-SEQUENCE:(\d+)/)?.[1] ?? 0);
 
+  // The rendition whose segment was actually measured leads the answer. If
+  // the sharpest one failed and a fallback played, the feed must not be
+  // advertised (and ranked) as the quality that did not answer.
+  const orderedVariants = rankedVariants(variants);
+  if (selectedVariant) {
+    orderedVariants.unshift(
+      ...orderedVariants.splice(orderedVariants.indexOf(selectedVariant), 1),
+    );
+  }
   const playable: DirectVariant[] = variants.length
-    ? variants
-        .sort((a, b) => b.bandwidth - a.bandwidth)
+    ? orderedVariants
         .slice(0, 3)
         .map((variant) => ({
-          manifestUrl: variant.url,
+          manifestUrl: variant.uri,
           quality: qualityOf(variant.resolution, variant.bandwidth),
           bandwidth: variant.bandwidth,
         }))

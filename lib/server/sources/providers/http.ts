@@ -21,15 +21,24 @@ export async function providerText(
   url: string,
   options: ProviderRequest = {},
 ): Promise<string | null> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const controller = new AbortController();
+  // A socket timeout alone does not bound a peer that trickles a response
+  // body forever. Failover discovery has one hard deadline, including the
+  // time spent consuming the body.
+  const deadline = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await upstreamText(url, {
-      timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      timeoutMs,
       headers: options.headers,
+      signal: controller.signal,
     });
     if (response.status < 200 || response.status >= 300) return null;
     return response.body;
   } catch {
     return null;
+  } finally {
+    clearTimeout(deadline);
   }
 }
 

@@ -29,12 +29,15 @@ are layered on top from ESPN's public API, and it all ships as a website you can
    and builds the full list of candidate feeds itself.
 2. **Measure** — every candidate is measured: HTTP latency, newest-segment availability and the
    **age of the newest segment** (that is the real live-edge lag, not a ping).
-3. **Host** — the app's own server takes over the feed: it reads the upstream playlist on a loop,
-   **downloads the segments as they appear** and keeps them on disk. The provider's doors are
-   used here, behind the scenes, and the server moves to the next one by itself when the current
-   one stops answering.
-4. **Publish** — the app writes a playlist of its own: a gapless window of the segments it
-   actually holds, in stream order, pointing at this app and nothing else.
+3. **Host** — the app's own server takes over the feed: playlist polling and bounded segment
+   downloads run independently, so one slow fragment cannot block the live edge. The player can
+   open after **3 contiguous segments** while the server fills its **32-segment reserve** on disk.
+   The provider's doors are used here, behind the scenes, and the server moves to the next one by
+   itself when the current one stops answering.
+4. **Publish** — the app writes a monotonic, gapless playlist of the segments it actually holds,
+   pointing at this app and nothing else. A permanent upstream hole gets a bounded 12-second grace
+   period; a complete later run can then take over without renumbering or discarding the played
+   prefix.
 5. **Serve** — the player pulls the playlist and the segments from the app. They are answered
    from the disk in milliseconds, because they were fetched a moment ago instead of being
    fetched while the player waits for them.
@@ -56,9 +59,9 @@ Two different kinds of delay are involved, and only one of them was ever ours to
   about it instead of pretending.
 - **The delivery delay.** This is the part that made the picture freeze: the provider's edge
   had to answer *while the player waited*, and the wait was the freeze. The app now fetches
-  ahead, so the edge is never in the player's way. On top of that the player keeps a **30-second
-  buffer** and sits a few segments behind the edge — the buffer is filled before it is needed,
-  so a hiccup upstream costs nothing on the screen.
+  ahead, so the edge is never in the player's way. Startup buffering adapts to the window that
+  is actually available; steady playback targets **75 seconds behind the live edge**, without
+  playback acceleration or forward catch-up seeks.
 
 Measured on the same feed and the same minute, a segment that took **600–2600 ms** to arrive
 from the provider's edge is served from the app's disk in **20–100 ms**.
@@ -221,20 +224,39 @@ setting in force and where it is kept.
 
 ### Tuning the personal server
 
-| Variable                   | Default | What it does                                     |
-| -------------------------- | ------- | ------------------------------------------------ |
-| `ARENA_MEDIA_CACHE`        | system temp | Where the fetched segments are kept          |
-| `ARENA_INGEST_POLL_MS`     | `1000`  | How often the upstream playlist is read         |
-| `ARENA_INGEST_PREFETCH`    | `6`     | How many segments are fetched ahead of the player   |
-| `ARENA_INGEST_KEEP`        | `16`    | How many segments are kept on disk (8 are published) |
-| `ARENA_INGEST_IDLE_TTL_MS` | `180000` | How long a feed keeps being fetched after the last request |
-| `ARENA_MEDIA_DEBUG`        | –       | `1` logs what the server is doing               |
+| Variable                           | Default     | What it does                                                       |
+| ---------------------------------- | ----------- | ------------------------------------------------------------------ |
+| `ARENA_MEDIA_CACHE`                | system temp | Where the fetched segments are kept                                |
+| `ARENA_INITIAL_PUBLISHED_SEGMENTS` | `3`         | Contiguous segments required for the first playlist (maximum 40)  |
+| `ARENA_INGEST_POLL_MS`             | `1000`      | How often the upstream playlist is read                            |
+| `ARENA_INGEST_PREFETCH`            | `32`        | How many segments the background reserve tries to hold             |
+| `ARENA_INGEST_KEEP`                | `48`        | How many segments are kept on disk (up to 40 are published)        |
+| `ARENA_INGEST_CONCURRENCY`         | `3`         | How many segments are downloaded at once                           |
+| `ARENA_INGEST_IDLE_TTL_MS`         | `180000`    | How long a feed keeps being fetched after the last request         |
+| `ARENA_MEDIA_DEBUG`                | –           | `1` logs what the server is doing                                  |
+
+The first playlist is published as soon as its small contiguous opening window exists; the deeper
+reserve keeps filling behind it. Reloads of an established playlist are answered immediately, and
+publication keeps stable application sequence numbers, never advertises a hole, and never moves
+backwards. Duplicate upstream filenames for one sequence do not replace media already shown to the
+player or reset the stall timer. A later run separated by a hole gets 12 seconds to join the established
+window; if the hole is permanent, a complete later run takes over with monotonic application numbers
+while the cached played prefix retains its identities.
 
 The player is tuned for the same reason the server is: the media comes out of the app's own disk,
-so chasing the live edge buys nothing and costs stalls. hls.js sits a few segments behind the edge
-with a **30-second buffer** (`liveSyncDurationCount: 4`, `maxBufferLength: 30`) instead of running
-in low-latency mode, and the server keeps six segments in front of the player — the buffer is
-filled before it is needed, which is what stops the picture from freezing.
+so chasing the live edge buys nothing and costs stalls. A cold player adapts its opening buffer and
+live-sync position to the window that actually exists. As the reserve deepens, playback retains a
+**75-second target delay**, with up to 90 seconds of forward buffer and no playback-rate catch-up or
+automatic seek to the live edge.
+
+AK47Live is a bounded playable-media fallback, not another board or startup service. It is first
+contacted 2.5 seconds after the selected match begins resolving, and only that match's catalog entry
+and selected streams are opened. Native HD is preferred for 7 seconds; a proven healthy fallback can
+then play within the 15-second overall source-selection deadline. Provider HD labels are not treated
+as measurements. Fallback playlists, redirects, variants, segments, initialisation files and keys
+must remain public HTTPS URLs, with their required Referer, Origin and User-Agent preserved. DASH,
+DRM, embed/WASM results and unsafe addresses are rejected. A late native HD source can be exposed as
+an explicit **HD available** choice, but never restarts a fallback that is already playing.
 
 Each run of the app writes into a cache directory of its own, and a segment is only ever served
 when the app fetched it in this run: a file left behind by an earlier run can never be handed to
@@ -335,8 +357,10 @@ to `http://127.0.0.1:3899` by default — point them somewhere else with
 Electron binary itself (`ELECTRON_RUN_AS_NODE=1`) on a random free port, then opens a themed
 1600x1000 window with custom minimize/maximize/close controls and drag-region header/ticker. A
 themed splash screen (`electron/splash.html`) shows immediately at launch and hands off once the
-main window is ready. External origins open in the system browser; a single-instance lock focuses
-the existing window.
+main window is ready. On a desktop watch screen, a custom bottom dock replaces Chromium's native
+controls; it hides with the cursor after four seconds of playback idle and stays available while
+paused. External origins open in the system browser; a single-instance lock focuses the existing
+window.
 `npm run installer` requires [Inno Setup 6](https://jrsoftware.org/isinfo.php)
 (`winget install JRSoftware.InnoSetup`).
 
@@ -423,6 +447,31 @@ setx ARENA_CODESIGN_SUBJECT "TotallyNoire"            # subject lookup
 
 Order matters: Authenticode rewrites the binaries, so it runs **before** `sign-release` — the
 Ed25519 signature is computed over the final, signed bytes, and clients verify exactly what ships.
+
+## Android TV
+
+The Android TV app is a standalone Capacitor Leanback app for the same `/tv` interface. It embeds
+Node.js 24 with `@capawesome/capacitor-nodejs` and runs the production Next.js server, HTTP scrapers,
+media cache, delayed playback, and failover on the TV itself. After a bundled loading screen confirms
+that the local server is ready, it opens `http://127.0.0.1:3000/tv`. No PC host, second app, or root
+is required, and the app never loads its interface from a LAN address.
+
+`npm run build:apk` builds both the server and the APK. The build uses the project-local
+`.android-sdk` when present, or the standard Android SDK location otherwise. It needs the Android 36
+platform, NDK 27.0.12077973, and CMake 3.22.1; the first Gradle build also downloads the plugin's
+checksum-verified Node runtime. Server updates preserve the preferences and source settings stored
+outside the replaceable Node project.
+
+```powershell
+npm run build:apk
+# release/Streamed-Arena-TV.apk
+adb connect 192.168.0.212:5555
+adb -s 192.168.0.212:5555 install -r release/Streamed-Arena-TV.apk
+```
+
+The APK is debug-signed for direct installation. Android TV uses DPAD navigation, Back, persistent
+WebView preferences, and the device's native keyboard for Search and Add teams; there is no custom
+on-screen keyboard in the app.
 
 ## iOS (sideload)
 
