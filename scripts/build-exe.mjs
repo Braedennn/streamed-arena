@@ -77,6 +77,9 @@ const appPaths = await packager({
   platform: 'win32',
   arch: 'x64',
   electron: electronVersion,
+  download: {
+    cacheRoot: process.env.ELECTRON_CACHE || join(root, '.electron-cache'),
+  },
   overwrite: true,
   icon: join(root, 'electron', 'icon.ico'),
   appBundleId: 'com.streamed.arena',

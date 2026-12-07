@@ -149,7 +149,11 @@ export function noteFeedCount(streamKey: string, count: number, hd: boolean): vo
  * the match is only counted once.
  */
 export function requestFeedCount(streamKey: string): void {
-  if (!streamKey || hasWatchers()) return;
+  // The Android TV cards do not display feed counts. Resolving every live
+  // match anyway opened provider embeds and consumed the device's memory
+  // while the viewer was only browsing. Opening a match still measures and
+  // records its real count; desktop keeps the background count behaviour.
+  if (!streamKey || process.env.ARENA_BOARD_COUNTS === '0' || hasWatchers()) return;
   const s = store();
   const existing = s.counts.get(streamKey);
   if (existing) {

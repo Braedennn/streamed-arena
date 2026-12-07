@@ -601,7 +601,22 @@ final class EmbedResolver {
 
     private void destroyPage(PageRequest page) {
         if (page.cleanup != null) ui.removeCallbacks(page.cleanup);
-        if (page.view != null && page.view != fetchView) destroyView(page.view);
+        if (page.view == null) return;
+        if (page.view != fetchView) {
+            destroyView(page.view);
+            return;
+        }
+        // Several resolutions can share the fetch view. An older cleanup must
+        // not unload a newer page that is still inside its resolver window.
+        for (PageRequest active : pageViews.values()) {
+            if (active != page && active.view == page.view) return;
+        }
+        // CDP fetches need a provider-origin page, not the heavy embed itself.
+        // Leaving the adopted view on the embed keeps its hidden player alive
+        // after every board probe, including when nobody is watching a match.
+        page.view.setWebViewClient(new WebViewClient());
+        page.view.stopLoading();
+        page.view.loadUrl(DOOR_REFERER);
     }
 
     private static void destroyView(WebView view) {

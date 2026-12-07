@@ -15,9 +15,13 @@ export function liveSyncSeconds(windowSeconds: number, targetDuration: number): 
  * old sixty-second target still applies automatically once a deep window is
  * present, but it can no longer make a valid small window impossible to play.
  */
-export function startupBufferSeconds(windowSeconds: number, targetDuration: number): number {
-  if (!Number.isFinite(windowSeconds) || windowSeconds <= 0) return targetDuration * 2;
-  return Math.min(60, Math.max(1, windowSeconds - targetDuration));
+export function startupBufferSeconds(
+  windowSeconds: number,
+  targetDuration: number,
+  maximumSeconds = 60,
+): number {
+  if (!Number.isFinite(windowSeconds) || windowSeconds <= 0) return Math.min(maximumSeconds, targetDuration * 2);
+  return Math.min(maximumSeconds, Math.max(1, windowSeconds - targetDuration));
 }
 
 /** Contiguous buffered media after the current playback position. */

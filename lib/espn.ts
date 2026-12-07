@@ -185,11 +185,33 @@ const GENERIC_TOKENS = new Set([
   'real', 'athletic', 'sporting', 'st',
 ]);
 
+/** The school in "University of Georgia" or "Ohio State University". */
+function universitySchool(normalized: string): string | null {
+  return /^university of (.+)$/.exec(normalized)?.[1] ?? /^(.+) university$/.exec(normalized)?.[1] ?? null;
+}
+
 function teamNameScore(a: string, b: string): number {
   const na = normalizeTeamName(a);
   const nb = normalizeTeamName(b);
   if (!na || !nb) return 0;
   if (na === nb) return 3;
+  // A scraped board occasionally splits one word ("Tenne Ssee"). Compare the
+  // complete compact names, never fuzzy prefixes or individual fragments, so
+  // that typo cannot pair two different teams.
+  if (na.replace(/ /g, '') === nb.replace(/ /g, '')) return 3;
+
+  // Provider boards often use the institution while ESPN adds the mascot.
+  // Remove only that final mascot: making "university" generic would also
+  // pair Georgia with Georgia Tech and Texas with Texas A&M.
+  const schoolA = universitySchool(na);
+  const schoolB = universitySchool(nb);
+  if (schoolA || schoolB) {
+    const school = schoolA ?? schoolB ?? '';
+    const other = schoolA ? nb : na;
+    const tokens = other.split(' ');
+    if (tokens.length > 1 && tokens.slice(0, -1).join(' ') === school) return 2;
+  }
+
   const tokensA = na.split(' ').filter((token) => !GENERIC_TOKENS.has(token));
   const tokensB = new Set(nb.split(' ').filter((token) => !GENERIC_TOKENS.has(token)));
   // Whole-word containment ("Arsenal" in "Arsenal FC" and "Vitoria Guimaraes"

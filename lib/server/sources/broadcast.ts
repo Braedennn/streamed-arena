@@ -27,5 +27,10 @@ export function preferNamedBroadcasts<T>(
 ): readonly T[] {
   if (networks.length === 0 || feeds.length === 0) return feeds;
   const named = feeds.filter((feed) => isNamedBroadcast(titleOf(feed), networks));
+  // "FOX" also matches FOX Deportes, but that is a different commentary
+  // track, not an English-market variant like "FOX USA". Keep the English
+  // station whenever this provider carries it; Deportes remains a last resort.
+  const english = named.filter((feed) => !/\bdeportes\b/i.test(titleOf(feed)));
+  if (english.length > 0) return english;
   return named.length > 0 ? named : feeds;
 }

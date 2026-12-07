@@ -210,6 +210,28 @@ export async function providerMatchesForMatch(
  * When the page cannot be opened, the feed stays what it was - the provider's
  * own player - because a match that plays is a match that plays.
  */
+/**
+ * Discovery must not outlast the clicked match's startup window. The resolver
+ * keeps running after this short wait and shares its answer with the channel;
+ * an unresolved page remains a usable door instead of becoming an empty pool.
+ */
+const EMBED_DISCOVERY_WAIT_MS = 2_500;
+
+async function resolveEmbedForDiscovery(page: string, fresh: boolean): Promise<string | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const answer = resolveEmbed(page, { fresh }).catch(() => null);
+  try {
+    return await Promise.race([
+      answer,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), EMBED_DISCOVERY_WAIT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function hostableFeeds(
   feeds: readonly ProviderFeed[],
   options: { fresh?: boolean } = {},
@@ -227,7 +249,7 @@ async function hostableFeeds(
   const resolved = new Map<string, string>();
   await Promise.all(
     [...pages].map(async (page) => {
-      const url = await resolveEmbed(page, { fresh: options.fresh });
+      const url = await resolveEmbedForDiscovery(page, options.fresh === true);
       if (url) resolved.set(page, url);
     }),
   );
@@ -307,10 +329,10 @@ export async function providerFeedsFor(
   if (preferred.length > 0) {
     const answers = await Promise.all(preferred);
     const feeds = answers.flat();
-    // An empty primary is not a reason to let the fastest scraper win. Its
-    // candidates may be pages that never produce media; wait for every backup
-    // and rank the real answers together so a playing PPV feed is not deferred.
-    firstFeeds = feeds.length > 0 ? feeds : (await Promise.all(work)).flat();
+    // An empty primary must not hold the match hostage until every slower
+    // backup finishes. The first provider with a real door brings up the
+    // player; the remaining answers still join below as measured failover.
+    firstFeeds = feeds.length > 0 ? feeds : await firstAny;
   } else {
     firstFeeds = await firstAny;
   }

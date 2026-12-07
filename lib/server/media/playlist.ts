@@ -199,6 +199,15 @@ export function parsePlaylist(body: string, baseUrl: string): ParsedPlaylist {
       sequence,
       programDateTime,
     });
+    // The tag applies to the segment immediately after it. Later segments
+    // inherit an advancing clock from their durations; repeating the explicit
+    // stamp would put several media segments at the same playback instant.
+    if (programDateTime) {
+      const stamp = Date.parse(programDateTime);
+      programDateTime = Number.isNaN(stamp)
+        ? null
+        : new Date(stamp + duration * 1000).toISOString();
+    }
   }
 
   return {

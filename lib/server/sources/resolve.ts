@@ -787,18 +787,22 @@ async function buildMatchSources(
   const { game } = entry.resolution;
   appendSources(resolved, selection.sources);
   if (selection.sources.length === 0) {
-    // A completely failed cold start gets a final answer, not a pool of
-    // unmeasured doors producing warmup 503s forever. Late measured native
-    // answers may still join the cache for the user's next explicit retry.
+    // A slow embed is still a real door of this match. The bounded selection
+    // deadline stops the metadata/probe wait; it must not erase that door and
+    // leave the watch page with no player whose manifest request could finish
+    // warming it. Truly absent providers still return an empty pool.
     entry.resolution = {
       ...entry.resolution,
-      sources: resolved.filter((source) => !source.unmeasured),
-      detail: game?.state === 'pre' && game.date > Date.now()
-        ? 'the event has not started'
-        : selection.timedOut
-          ? 'no provider delivered playable media before the startup deadline'
-          : 'no provider delivered playable media',
+      sources: resolved,
+      detail: resolved.length > 0
+        ? 'provider feeds are still warming'
+        : game?.state === 'pre' && game.date > Date.now()
+          ? 'the event has not started'
+          : selection.timedOut
+            ? 'no provider delivered playable media before the startup deadline'
+            : 'no provider delivered playable media',
     };
+    sortSources(resolved);
   } else {
     sortSources(resolved);
   }

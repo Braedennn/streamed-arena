@@ -8,6 +8,7 @@ import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
     private EmbedResolver embedResolver;
+    private ArenaUpdater arenaUpdater;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -24,10 +25,19 @@ public class MainActivity extends BridgeActivity {
 
         embedResolver = new EmbedResolver(this);
         embedResolver.start();
+        arenaUpdater = new ArenaUpdater(this);
+        arenaUpdater.start();
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        if (arenaUpdater != null) arenaUpdater.onResume();
     }
 
     @Override
     public void onDestroy() {
+        if (arenaUpdater != null) arenaUpdater.close();
         if (embedResolver != null) embedResolver.close();
         super.onDestroy();
     }

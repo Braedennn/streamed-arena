@@ -25,6 +25,17 @@ assert.deepEqual(
   'an unfamiliar station naming convention does not remove every door',
 );
 assert.deepEqual(preferNamedBroadcasts(feeds, [], (feed) => feed), feeds);
+const foxFeeds = ['FOX USA', 'FOX Deportes (mirror player)', 'FOX Deportes', 'Event SD Stream'];
+assert.deepEqual(
+  preferNamedBroadcasts(foxFeeds, ['FOX'], (feed) => feed),
+  ['FOX USA'],
+  'FOX Deportes never displaces the English FOX station',
+);
+assert.deepEqual(
+  preferNamedBroadcasts(['FOX Deportes'], ['FOX'], (feed) => feed),
+  ['FOX Deportes'],
+  'a Spanish station remains available when it is the only named option',
+);
 
 // Load the real comparator without its unrelated ESPN request dependencies.
 const require = createRequire(import.meta.url);
@@ -46,5 +57,12 @@ assert.ok(!sameTeam('Real Madrid', 'Real Sociedad'), 'generic club words still c
 assert.ok(sameTeam('Paris Saint-Germain', 'PSG'), 'the PSG acronym names Paris Saint-Germain');
 assert.ok(sameTeam('PSG', 'Paris Saint-Germain'), 'the PSG alias works in either board order');
 assert.ok(sameTeam('France Ligue 1 — PSG', 'Paris Saint-Germain'), 'a league prefix does not hide the exact team');
+assert.ok(sameTeam('Georgia Bulldogs', 'University of Georgia'), 'the SEC Championship school name matches its ESPN name');
+assert.ok(sameTeam('University of Georgia', 'Georgia Bulldogs'), 'the university alias works in either board order');
+assert.ok(sameTeam('Texas Longhorns', 'University of Texas'), 'a university alias matches the school plus its mascot');
+assert.ok(!sameTeam('University of Georgia', 'Georgia Tech Yellow Jackets'), 'a university alias does not pair different Georgia schools');
+assert.ok(!sameTeam('University of Texas', 'Texas A&M Aggies'), 'a university alias does not pair different Texas schools');
+assert.ok(sameTeam('Tenne Ssee Titans', 'Tennessee Titans'), 'an accidental space inside a team word does not hide its other providers');
+assert.ok(!sameTeam('New York Giants', 'New York Jets'), 'compact matching still distinguishes different teams');
 
-console.log('source matching checks passed: 15/15');
+console.log('source matching checks passed: 24/24');

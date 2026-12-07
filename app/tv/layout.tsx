@@ -20,8 +20,8 @@ const ACTIVE: { prefix: string; id: string }[] = [
 function TvBackground() {
   return (
     <div className="pointer-events-none fixed inset-0 overflow-hidden" aria-hidden>
-      <div className="absolute -right-[12rem] -top-[24rem] h-[48rem] w-[48rem] rounded-full bg-[#72111d]/[0.09] blur-[120px]" />
-      <div className="absolute bottom-[-28rem] left-[18rem] h-[46rem] w-[46rem] rounded-full bg-[#24324a]/[0.055] blur-[130px]" />
+      <div className="absolute -right-[12rem] -top-[24rem] h-[48rem] w-[48rem] rounded-full bg-[radial-gradient(circle,rgba(114,17,29,0.09)_0%,rgba(114,17,29,0)_70%)]" />
+      <div className="absolute bottom-[-28rem] left-[18rem] h-[46rem] w-[46rem] rounded-full bg-[radial-gradient(circle,rgba(36,50,74,0.055)_0%,rgba(36,50,74,0)_70%)]" />
     </div>
   );
 }

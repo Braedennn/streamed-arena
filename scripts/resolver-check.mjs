@@ -153,14 +153,17 @@ const mirrorApi = PROVIDER_APIS.find((api) => api.id === 'daddylive');
 primaryApi.events = async () => [providerEvent('primary-game')];
 primaryApi.feeds = async () => [];
 mirrorApi.events = async () => [providerEvent('mirror-game')];
-mirrorApi.feeds = async () => [{
-  eventId: 'mirror-game',
-  quality: 'HD',
-  title: 'An unanswered mirror door',
-  manifestUrl: 'https://media.example.test/mirror/index.m3u8',
-  playerUrl: null,
-  referers: [],
-}];
+mirrorApi.feeds = async () => {
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  return [{
+    eventId: 'mirror-game',
+    quality: 'HD',
+    title: 'An unanswered mirror door',
+    manifestUrl: 'https://media.example.test/mirror/index.m3u8',
+    playerUrl: null,
+    referers: [],
+  }];
+};
 backupApi.events = async () => {
   await new Promise((resolve) => setTimeout(resolve, 20));
   return [providerEvent('backup-game')];
@@ -187,13 +190,19 @@ check(
     fallbackMatches.some((match) => match.api.id === 'ppv'),
   fallbackMatches.map((match) => match.api.id).join(', '),
 );
-const fallbackFeeds = await providerFeedsFor(fallbackMatches);
+const lateFeeds = [];
+const fallbackFeeds = await providerFeedsFor(fallbackMatches, (feeds) => lateFeeds.push(...feeds));
 check(
-  'the backup feed is returned when the primary source list is empty',
-  fallbackFeeds.length === 2 && fallbackFeeds.some((feed) => feed.providerId === 'daddylive') &&
-    fallbackFeeds.some((feed) => feed.providerId === 'ppv' &&
-      feed.feed.manifestUrl === 'https://media.example.test/backup/index.m3u8'),
+  'the fastest backup door is returned when the primary source list is empty',
+  fallbackFeeds.length === 1 && fallbackFeeds[0]?.providerId === 'ppv' &&
+    fallbackFeeds[0]?.feed.manifestUrl === 'https://media.example.test/backup/index.m3u8',
   JSON.stringify(fallbackFeeds),
+);
+await new Promise((resolve) => setTimeout(resolve, 90));
+check(
+  'a slower backup joins as failover instead of delaying the first door',
+  lateFeeds.length === 1 && lateFeeds[0]?.providerId === 'daddylive',
+  JSON.stringify(lateFeeds),
 );
 for (const { api, events, feeds } of originals) {
   api.events = events;

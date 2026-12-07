@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   bestVariant,
   buildLocalPlaylist,
+  parsePlaylist,
   parseVariants,
   qualityOf,
   rankedVariants,
@@ -82,6 +83,30 @@ assert.deepEqual(
 );
 assert.equal(qualityOf('1920x1080', 4000000), '1080p');
 assert.equal(qualityOf('', 4000000), '1080p');
+
+const sparseClock = parsePlaylist(`#EXTM3U
+#EXT-X-MEDIA-SEQUENCE:74514
+#EXT-X-PROGRAM-DATE-TIME:2026-12-06T00:40:00.395Z
+#EXTINF:6.156,
+74514.ts
+#EXTINF:5.889,
+74515.ts
+#EXTINF:5.522,
+74516.ts
+#EXT-X-PROGRAM-DATE-TIME:2026-12-06T00:40:17.963Z
+#EXTINF:7.007,
+74517.ts
+`, 'https://example.test/live/index.m3u8');
+assert.deepEqual(
+  sparseClock.segments.map((segment) => segment.programDateTime),
+  [
+    '2026-12-06T00:40:00.395Z',
+    '2026-12-06T00:40:06.551Z',
+    '2026-12-06T00:40:12.440Z',
+    '2026-12-06T00:40:17.963Z',
+  ],
+  'sparse program-date-time tags advance by segment duration instead of repeating one timestamp',
+);
 
 const strmfree = { service: 'strmfree' };
 const direct = { service: 'direct', direct: true };
@@ -167,7 +192,8 @@ assert.equal(currentUpstream(sticky)?.serverId, 'strmfree-cdn', 'the playing doo
 
 assert.equal(INITIAL_PUBLISHED_SEGMENTS, 3, 'the initial publication threshold defaults to three');
 assert.equal(startupBufferSeconds(12, 4), 8, 'three cold segments need only their usable forward buffer');
-assert.equal(startupBufferSeconds(80, 4), 60, 'a deep window retains the sixty-second startup target');
+assert.equal(startupBufferSeconds(80, 4), 60, 'a deep desktop window retains the sixty-second startup target');
+assert.equal(startupBufferSeconds(80, 4, 20), 20, 'the TV startup target leaves headroom below its forward-buffer cap');
 assert.equal(liveSyncSeconds(12, 4), 8, 'cold live sync fits the available window');
 assert.equal(liveSyncSeconds(80, 4), 75, 'a deep window retains the steady-state delay');
 

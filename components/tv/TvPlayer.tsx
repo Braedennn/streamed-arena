@@ -19,7 +19,9 @@ interface TvPlayerProps {
 
 const CONTROLS_MS = 4_000;
 const STALL_GRACE_MS = 10_000;
-const START_BUFFER_SECONDS = 60;
+// Leave headroom below the TV's sixty-second forward-buffer cap. Requiring
+// the cap itself can pause a deep live stream forever at time zero.
+const START_BUFFER_SECONDS = 20;
 
 export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }: TvPlayerProps) {
   const videoRef = React.useRef<HTMLVideoElement>(null);
@@ -173,9 +175,12 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
         hls = new Hls({
           enableWorker: true,
           lowLatencyMode: false,
-          backBufferLength: 60,
-          maxBufferLength: 120,
-          maxMaxBufferLength: 240,
+          // A television WebView shares a small memory budget with the media
+          // server. Keep enough media to ride out recovery without retaining
+          // several minutes of already-played and upcoming video.
+          backBufferLength: 30,
+          maxBufferLength: 60,
+          maxMaxBufferLength: 120,
           // Choose one opening position from the window that actually exists.
           // LEVEL_LOADED adapts it before the first fragment is selected. Once
           // playing there is no maximum-latency seek, playback-rate catch-up,
@@ -198,7 +203,7 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
           const target = data.details.targetduration || 4;
           if (!openingWindowRead) {
             openingWindowRead = true;
-            startupBufferRef.current = startupBufferSeconds(data.details.totalduration, target);
+            startupBufferRef.current = startupBufferSeconds(data.details.totalduration, target, START_BUFFER_SECONDS);
           }
           if (hls) hls.config.liveSyncDuration = liveSyncSeconds(data.details.totalduration, target);
           playWhenBuffered();

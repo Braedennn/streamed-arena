@@ -38,33 +38,40 @@ interface Spot {
   readonly box: DOMRect;
 }
 
-function spots(): Spot[] {
+function spot(element: HTMLElement): Spot | null {
+  if (element.hasAttribute('disabled')) return null;
+  let node: HTMLElement | null = element;
+  while (node) {
+    if (node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('inert')) return null;
+    node = node.parentElement;
+  }
+  // Read geometry once. Repeating getClientRects(), getBoundingClientRect()
+  // and getComputedStyle() for every card forced a full style/layout pass on
+  // each remote press, which is especially expensive on television WebViews.
+  const box = element.getBoundingClientRect();
+  if (box.width < 4 || box.height < 4) return null;
+  return {
+    element,
+    row: element.closest('[data-tv-row]')?.getAttribute('data-tv-row') ?? `${Math.round(box.top)}`,
+    box,
+  };
+}
+
+function spots(elements: Iterable<HTMLElement> = document.querySelectorAll<HTMLElement>('[data-tv-focus]')): Spot[] {
   const found: Spot[] = [];
-  const elements = document.querySelectorAll<HTMLElement>('[data-tv-focus]');
   for (const element of elements) {
-    if (element.hasAttribute('disabled')) continue;
-    let node: HTMLElement | null = element;
-    let hidden = false;
-    while (node) {
-      if (node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('inert')) {
-        hidden = true;
-        break;
-      }
-      node = node.parentElement;
-    }
-    if (hidden) continue;
-    // Read geometry once. Repeating getClientRects(), getBoundingClientRect()
-    // and getComputedStyle() for every card forced a full style/layout pass on
-    // each remote press, which is especially expensive on television WebViews.
-    const box = element.getBoundingClientRect();
-    if (box.width < 4 || box.height < 4) continue;
-    found.push({
-      element,
-      row: element.closest('[data-tv-row]')?.getAttribute('data-tv-row') ?? `${Math.round(box.top)}`,
-      box,
-    });
+    const candidate = spot(element);
+    if (candidate) found.push(candidate);
   }
   return found;
+}
+
+/** Measures one rail instead of forcing layout for every row on the page. */
+function spotsInRow(row: string): Spot[] {
+  const elements = [...document.querySelectorAll<HTMLElement>('[data-tv-focus]')].filter(
+    (element) => element.closest('[data-tv-row]')?.getAttribute('data-tv-row') === row,
+  );
+  return spots(elements);
 }
 
 function markLit(element: HTMLElement): void {
@@ -184,9 +191,31 @@ export function walk(event: KeyboardEvent): boolean {
 
   const direction = ARROW_KEYS[event.key];
   if (!direction) return false;
+  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+  // Horizontal movement is the common case. Only the current rail's geometry
+  // is relevant; measuring every card in every row made each press wait for a
+  // page-sized style and layout pass on low-powered television WebViews.
+  if (active && (direction === 'left' || direction === 'right')) {
+    const row = active.closest('[data-tv-row]')?.getAttribute('data-tv-row');
+    const current = row ? spot(active) : null;
+    if (row && current) {
+      const sameRow = spotsInRow(row).filter(
+        (candidate) => Math.abs(candidate.box.top - current.box.top) < 24,
+      );
+      const step = direction === 'left' ? -1 : 1;
+      const at = sameRow.findIndex((candidate) => candidate.element === active);
+      const next = sameRow[at + step];
+      if (next) {
+        focusSpot(next);
+        event.preventDefault();
+        return true;
+      }
+    }
+  }
+
   const found = spots();
   if (found.length === 0) return false;
-  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const current = found.find((spot) => spot.element === active) ?? null;
   if (!current) {
     focusSpot(initialSpot(found));
@@ -267,14 +296,20 @@ export function useSpatialNav(): void {
   React.useEffect(() => {
     let frame = 0;
     const restore = () => {
-      const found = spots();
-      if (found.length === 0) return;
       const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      const current = found.find((spot) => spot.element === active);
-      if (current) {
-        markLit(current.element);
+      // Countdown text and other routine mutations do not move a valid focus.
+      // Keep the existing light without measuring the whole page again.
+      if (
+        active?.isConnected &&
+        active.matches('[data-tv-focus]') &&
+        !active.hasAttribute('disabled') &&
+        !active.closest('[aria-hidden="true"], [inert]')
+      ) {
+        markLit(active);
         return;
       }
+      const found = spots();
+      if (found.length === 0) return;
       const wasContent = Boolean(lastContentElement && !document.contains(lastContentElement));
       const content = found.find(
         (spot) => spot.element.closest('[data-tv-main]') && spot.element.hasAttribute('data-tv-entry'),

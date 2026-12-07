@@ -227,6 +227,7 @@ setting in force and where it is kept.
 | Variable                           | Default     | What it does                                                       |
 | ---------------------------------- | ----------- | ------------------------------------------------------------------ |
 | `ARENA_MEDIA_CACHE`                | system temp | Where the fetched segments are kept                                |
+| `ARENA_BOARD_COUNTS`               | `1`         | `0` disables speculative background feed-count resolution         |
 | `ARENA_INITIAL_PUBLISHED_SEGMENTS` | `3`         | Contiguous segments required for the first playlist (maximum 40)  |
 | `ARENA_INGEST_POLL_MS`             | `1000`      | How often the upstream playlist is read                            |
 | `ARENA_INGEST_PREFETCH`            | `32`        | How many segments the background reserve tries to hold             |
@@ -246,8 +247,14 @@ while the cached played prefix retains its identities.
 The player is tuned for the same reason the server is: the media comes out of the app's own disk,
 so chasing the live edge buys nothing and costs stalls. A cold player adapts its opening buffer and
 live-sync position to the window that actually exists. As the reserve deepens, playback retains a
-**75-second target delay**, with up to 90 seconds of forward buffer and no playback-rate catch-up or
-automatic seek to the live edge.
+**75-second target delay**, with up to 90 seconds of forward buffer on desktop and 60 seconds on TV.
+TV startup needs at most 20 seconds of real forward media, leaving headroom below that buffer cap,
+and no playback-rate catch-up or automatic seek to the live edge. Android keeps the same server-side
+reserve but downloads at most two segments concurrently and leaves speculative board counts off.
+Slow provider embeds stay available as warming doors when discovery reaches its bounded wait; the
+first provider with a real door can start playback while slower providers continue resolving as failover.
+Manifest retries keep the player attached throughout that recovery, and exact compact team-name matching
+repairs accidental spaces inside provider names without introducing fuzzy cross-team matches.
 
 AK47Live is a bounded playable-media fallback, not another board or startup service. It is first
 contacted 2.5 seconds after the selected match begins resolving, and only that match's catalog entry
@@ -472,6 +479,12 @@ adb -s 192.168.0.212:5555 install -r release/Streamed-Arena-TV.apk
 The APK is debug-signed for direct installation. Android TV uses DPAD navigation, Back, persistent
 WebView preferences, and the device's native keyboard for Search and Add teams; there is no custom
 on-screen keyboard in the app.
+
+On launch and every minute, the native updater watches GitHub's release feed. When the feed changes,
+it checks the latest release for a newer `Streamed-Arena-TV.apk`; unchanged minutes do not consume the
+GitHub API's hourly request limit. It downloads in the background and verifies the release's size and
+SHA-256, plus the APK package name and version, before opening Android's installer. Android may ask
+once for permission to install apps from Streamed Arena, and confirms each update through the system installer.
 
 ## iOS (sideload)
 

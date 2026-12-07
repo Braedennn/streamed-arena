@@ -582,6 +582,15 @@ try {
   counts.requestFeedCount('playback-count-pause');
   await new Promise((resolve) => setTimeout(resolve, 500));
   assert.equal(nativeCountCalls, 1, 'a late empty count is not immediately retried underneath playback');
+  process.env.ARENA_BOARD_COUNTS = '0';
+  try {
+    counts.requestFeedCount('disabled-board-count');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(nativeCountCalls, 1, 'constrained TV boards do not resolve unused feed counts');
+    assert.equal(counts.feedCountOf('disabled-board-count'), undefined);
+  } finally {
+    delete process.env.ARENA_BOARD_COUNTS;
+  }
 
   const duplicate = channels.ensureChannel({ streamKey: 'duplicate-ingest-check', slot: 'match', quality: '720p' });
   duplicate.createdAt = 1;

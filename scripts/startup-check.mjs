@@ -383,6 +383,41 @@ assert.equal(parsed[0].source.userAgent, 'PlaylistAgent/2.0');
   await module.exports.resolveMatchSources('delayed-metadata-check');
   assert.ok(preparedAt - clickedAt >= 2_300, 'the clicked fallback does not start before its delay');
   assert.ok(preparedAt - clickedAt < 3_400, 'slow match metadata does not postpone the clicked AK47 catalog');
+
+  const coldEvent = {
+    id: 'cold-football',
+    title: 'Alpha United at Beta City',
+    sport: 'football',
+    league: 'NFL',
+    network: 'CBS',
+    startsAt: now,
+    endsAt: now + 3600,
+    live: true,
+    teams: ['Alpha United', 'Beta City'],
+  };
+  mocks['@/lib/server/sources/providers'].providerMatchesForMatch = async () => [{ api: { id: 'ppv' }, event: coldEvent }];
+  mocks['@/lib/server/sources/providers'].providerFeedsFor = async () => [{
+    providerId: 'ppv',
+    providerLabel: 'PPV',
+    event: coldEvent,
+    feed: {
+      eventId: coldEvent.id,
+      quality: '1080p',
+      title: coldEvent.title,
+      manifestUrl: null,
+      playerUrl: 'https://taifood-blog.asia/embed/cold-football',
+      referers: [],
+    },
+  }];
+  mocks['@/lib/server/sources/providers/embed'].isEmbedPage = () => true;
+  mocks['@/lib/server/sources/selection'].selectStartupSources = async (options) => {
+    await options.native(() => undefined);
+    return { sources: [], selectedFallback: false, timedOut: true };
+  };
+  const cold = await module.exports.resolveMatchSources('cold-football-check');
+  assert.equal(cold.sources.length, 1, 'a slow provider door survives the bounded discovery deadline');
+  assert.equal(cold.sources[0].unmeasured, true, 'the surviving door can finish warming through its manifest');
+  assert.equal(cold.detail, 'provider feeds are still warming');
 }
 
 console.log('startup selection and AK47 checks passed');
