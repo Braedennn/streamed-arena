@@ -366,8 +366,8 @@ Electron binary itself (`ELECTRON_RUN_AS_NODE=1`) on a random free port, then op
 themed splash screen (`electron/splash.html`) shows immediately at launch and hands off once the
 main window is ready. On a desktop watch screen, a custom bottom dock replaces Chromium's native
 controls; it hides with the cursor after four seconds of playback idle and stays available while
-paused. External origins open in the system browser; a single-instance lock focuses the existing
-window.
+paused. New-window requests (including middle-clicks) and external-origin navigations stay contained
+instead of opening a system browser; a single-instance lock focuses the existing window.
 `npm run installer` requires [Inno Setup 6](https://jrsoftware.org/isinfo.php)
 (`winget install JRSoftware.InnoSetup`).
 
@@ -394,7 +394,8 @@ When a newer release is found, the popup appears **immediately** — it says *Do
 ~124 MB installer comes down and only then offers **Restart to update** — so you learn about a new
 version long before it is ready to install. The installer lands in
 `%APPDATA%\streamed-arena\updates` and the themed in-app popup
-(`components/updater/UpdatePopup.tsx`) offers **Restart to update** — the installer runs
+(`components/updater/UpdatePopup.tsx`, mounted on both desktop interfaces, including playback) offers
+**Restart to update** — the installer runs
 silently (`/SILENT /UPDATE=1`), replaces the app and relaunches it. **Not now** dismisses the
 popup (it returns on the next launch) and the update stays reachable from
 **Streamed Arena → Restart to install update**; **Check for Updates…** force-checks anytime.

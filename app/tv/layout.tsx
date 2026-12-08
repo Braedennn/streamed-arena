@@ -5,6 +5,7 @@ import { Suspense } from 'react';
 import { usePathname, useParams, useSearchParams } from 'next/navigation';
 import { TvSidebar } from '@/components/tv/TvSidebar';
 import { useSpatialNav } from '@/components/tv/SpatialNav';
+import { UpdatePopup } from '@/components/updater/UpdatePopup';
 
 const ACTIVE: { prefix: string; id: string }[] = [
   { prefix: '/tv/preferences', id: 'settings' },
@@ -27,7 +28,12 @@ function TvBackground() {
 }
 
 export default function TvLayout({ children }: { children: React.ReactNode }) {
-  return <TvLayoutInner>{children}</TvLayoutInner>;
+  return (
+    <>
+      <TvLayoutInner>{children}</TvLayoutInner>
+      <UpdatePopup />
+    </>
+  );
 }
 
 function TvSidebarScoped({ active, pathSport }: { active: string; pathSport: string | null }) {

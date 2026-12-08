@@ -2,6 +2,7 @@
 
 import * as React from 'react';
 import { Clock3 } from 'lucide-react';
+import { VersionSettings } from '@/components/updater/VersionSettings';
 
 /** The quiet, glanceable date and time shown across the TV app. */
 export function TvClock() {
@@ -65,6 +66,7 @@ export function TvPageHeader({
       </div>
       <div className="flex shrink-0 items-center gap-5">
         {actions}
+        <VersionSettings />
         {clock ? <TvClock /> : null}
       </div>
     </header>

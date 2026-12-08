@@ -1,4 +1,4 @@
-const { app, BrowserWindow, shell, dialog, session, Menu, ipcMain } = require('electron');
+const { app, BrowserWindow, dialog, session, Menu, ipcMain } = require('electron');
 const { spawn } = require('child_process');
 const fs = require('node:fs');
 const path = require('path');
@@ -408,46 +408,19 @@ function createWindow(url) {
   mainWindow.on('maximize', sendWindowState);
   mainWindow.on('unmaximize', sendWindowState);
 
-  // Popup-ad shield: Electron's reduced extension API means uBlock Origin
-  // cannot see or close popup windows itself, so popups are adjudicated here.
-  // Popups opened by the app's own UI (referrer = app origin) are legit links
-  // and are handed to the system browser; anything opened from a third-party
-  // frame (stream-embed iframes, ad scripts — the classic popup/popunder ads)
-  // is denied outright, so it never spawns an app window nor a browser tab.
-  mainWindow.webContents.setWindowOpenHandler(({ url: target, referrer }) => {
-    // `referrer` is an object ({ url, policy }), not a string — parsing it
-    // directly always threw, so even the app's own links were denied.
-    let fromAppUI = false;
-    try {
-      fromAppUI = new URL((referrer && referrer.url) || '').origin === appOrigin;
-    } catch {
-      fromAppUI = false;
-    }
-    if (fromAppUI && /^https?:\/\//.test(target)) void shell.openExternal(target);
-    return { action: 'deny' };
-  });
+  // This is an app window, not a browser launcher. Middle-clicks, target=_blank
+  // links, window.open and embedded popup scripts are all contained here;
+  // ordinary left-clicks on app links still navigate inside this window.
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
-  // The window never leaves the app origin. A stream embed can still try to
-  // redirect the whole window (`top.location = <ad>`); that used to be handed
-  // to the system browser, i.e. an ad tab opening itself. Now an off-origin
-  // navigation is only passed on when the app's own page started it.
+  // The window never leaves the app origin or hands a navigation to the
+  // system browser, regardless of whether the app UI or an embed started it.
   mainWindow.webContents.on('will-navigate', (event, target) => {
-    let next;
     try {
-      next = new URL(target);
+      if (new URL(target).origin !== appOrigin) event.preventDefault();
     } catch {
       event.preventDefault();
-      return;
     }
-    if (next.origin === appOrigin) return;
-    event.preventDefault();
-    let fromAppUI = false;
-    try {
-      fromAppUI = Boolean(event.initiator) && new URL(event.initiator.url).origin === appOrigin;
-    } catch {
-      fromAppUI = false;
-    }
-    if (fromAppUI && /^https?:$/.test(next.protocol)) void shell.openExternal(target);
   });
 
   mainWindow.on('closed', () => {
