@@ -19,6 +19,8 @@ interface TvPlayerProps {
 
 const CONTROLS_MS = 4_000;
 const STALL_GRACE_MS = 10_000;
+const STARTUP_TIMEOUT_MS = 30_000;
+const PLAY_PENDING_TIMEOUT_MS = 8_000;
 // Leave headroom below the TV's sixty-second forward-buffer cap. Requiring
 // the cap itself can pause a deep live stream forever at time zero.
 const START_BUFFER_SECONDS = 20;
@@ -29,6 +31,7 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
   const [error, setError] = React.useState<string | null>(null);
   const [controls, setControls] = React.useState(true);
   const [controlsAge, setControlsAge] = React.useState(0);
+  const [startupAttempt, setStartupAttempt] = React.useState(0);
   const onErrorRef = React.useRef(onError);
   const onPlayingRef = React.useRef(onPlaying);
   const lastPointerWake = React.useRef(0);
@@ -89,14 +92,39 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
     let recoveries = 0;
     let failureReported = false;
     let recoveryTimer: number | null = null;
+    let playRequestedAt = 0;
+    const startedAt = Date.now();
+    let startupWatchdog: number | null = null;
     setStatus('loading');
     setError(null);
     hasPlayedRef.current = false;
     userPausedRef.current = false;
     startupBufferRef.current = START_BUFFER_SECONDS;
 
+    // Chromium can leave play() pending forever without emitting an error,
+    // even when a complete opening buffer exists. A pending promise is not a
+    // playable feed: bound the whole opening and rebuild the HLS session when
+    // necessary instead of leaving the match on its starting screen forever.
+    startupWatchdog = window.setInterval(() => {
+      if (cancelled || userPausedRef.current) return;
+      if (hasPlayedRef.current) {
+        if (startupWatchdog !== null) window.clearInterval(startupWatchdog);
+        startupWatchdog = null;
+        return;
+      }
+      const age = Date.now() - startedAt;
+      const playPending = playRequestedAt > 0 && Date.now() - playRequestedAt >= PLAY_PENDING_TIMEOUT_MS;
+      if (!playPending && age < STARTUP_TIMEOUT_MS) return;
+      if (startupWatchdog !== null) window.clearInterval(startupWatchdog);
+      startupWatchdog = null;
+      onErrorRef.current?.('The feed did not start');
+      setStartupAttempt((attempt) => attempt + 1);
+    }, 1_000);
+
     const fail = (message: string) => {
       if (cancelled) return;
+      if (startupWatchdog !== null) window.clearInterval(startupWatchdog);
+      startupWatchdog = null;
       setStatus('error');
       setError(message);
     };
@@ -116,6 +144,7 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
       // are buffered so the opening minute cannot immediately run dry.
       if (forward < startupBufferRef.current) return;
       startupComplete = true;
+      playRequestedAt = Date.now();
       play();
     };
     playWhenBufferedRef.current = playWhenBuffered;
@@ -238,6 +267,8 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
 
     return () => {
       cancelled = true;
+      if (startupWatchdog !== null) window.clearInterval(startupWatchdog);
+      startupWatchdog = null;
       if (recoveryTimer !== null) window.clearTimeout(recoveryTimer);
       recoveryTimer = null;
       playWhenBufferedRef.current = () => undefined;
@@ -247,7 +278,7 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
       video.removeAttribute('src');
       video.load();
     };
-  }, [src]);
+  }, [src, startupAttempt]);
 
   React.useEffect(
     () => () => {
