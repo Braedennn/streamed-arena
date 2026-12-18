@@ -43,7 +43,7 @@ import {
 } from '@/lib/server/sources/providers/ak47live';
 import { selectStartupSources } from '@/lib/server/sources/selection';
 
-const CACHE_TTL_MS = 20_000;
+const CACHE_TTL_MS = 10_000;
 /** How many candidates are measured at the same time. */
 const PROBE_CONCURRENCY = 4;
 /** How many candidates are measured at all. */
@@ -57,7 +57,7 @@ const MAX_PROBES = 12;
  * kept as doors all the same, and the server reads them when the doors in
  * front of them are done.
  */
-const PROBE_DEADLINE_MS = 8_000;
+const PROBE_DEADLINE_MS = 5_000;
 
 /**
  * The score of a feed that has not answered yet.
@@ -69,12 +69,12 @@ const UNMEASURED_SCORE = -100;
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-// A sharper picture wins over a small difference in lag. One quality tier is
+// Prefer Full HD over UHD for sustained live playback. One quality tier is
 // worth more than the whole measured freshness penalty, so a healthy 1080p
 // feed that is a minute behind is not displaced by a fresh 720p feed.
 const QUALITY_WEIGHT: Record<string, number> = {
-  '2160p': 200,
-  '1080p': 150,
+  '2160p': 150,
+  '1080p': 200,
   '720p': 100,
   '540p': 50,
   '480p': 40,
@@ -626,6 +626,7 @@ function resolvedDirectSources(
         providerLabel: source.carrierLabel,
         title: source.title || source.carrierLabel,
         manifestUrl: source.manifestUrl,
+        audio: source.audio,
         referers: source.referers,
         quality: source.quality,
         network: source.carrierLabel,
@@ -842,18 +843,27 @@ async function buildNativeMatchSources(
     const teams: [string, string] = game
       ? [game.home?.name ?? '', game.away?.name ?? '']
       : teamsOfTitle(providerName);
-    const matches = await providerMatchesForMatch(streamKey, providerName, teams);
-    // The carrier's own feed of this game: the broadcaster the scoreboard
-    // names is read the same way the app on its own reads it - its pages, its
-    // feed. It is one more door of the match, not a replacement for the
-    // providers, and it is asked while the providers' feeds are measured so
-    // the answer is not a minute later for it. A carrier that puts the game
-    // behind a subscription answers with nothing here, and the providers'
-    // feeds stand as they are.
+    // Start independent carrier and free-channel lookups before provider
+    // matching. Their measured feeds can open the match immediately; a slow
+    // provider API must not postpone a broadcaster that is already healthy.
     const carriers = game
       ? resolveDirectSources(game.id).catch(() => null)
       : Promise.resolve(null);
     const freeChannels = candidatesFor(game, streamKey, providerName).catch(() => []);
+    const directBackup = carriers.then((direct) => {
+      const measured = resolvedDirectSources(direct);
+      mergeLaterSources(streamKey, store, measured);
+      for (const source of measured) onMeasured?.(source);
+      if (direct && direct.sources.length > 0) {
+        trace(`${streamKey}: carrier ${direct.sources[0]?.carrierLabel} answered with ${direct.sources.length} feed(s)`);
+      }
+    });
+    const freeBackup = freeChannels.then(async (candidates) => {
+      mergeLaterSources(streamKey, store, await measure(candidates, onMeasured));
+    });
+    const backups = Promise.all([directBackup, freeBackup]).then(() => undefined);
+
+    const matches = await providerMatchesForMatch(streamKey, providerName, teams);
     // STRMfree is preferred when it carries the match. The other providers
     // resolve in parallel and are added as failover when they answer.
     const providerFeeds = await providerCandidates(matches, game?.networks ?? [], (more) => {
@@ -873,18 +883,6 @@ async function buildNativeMatchSources(
     // Direct carriers and free channels are failover. A playable STRMfree
     // answer is returned immediately; those slower lookups join the same
     // answer when they finish instead of holding the primary picture back.
-    const directBackup = carriers.then((direct) => {
-      const measured = resolvedDirectSources(direct);
-      mergeLaterSources(streamKey, store, measured);
-      for (const source of measured) onMeasured?.(source);
-      if (direct && direct.sources.length > 0) {
-        trace(`${streamKey}: carrier ${direct.sources[0]?.carrierLabel} answered with ${direct.sources.length} feed(s)`);
-      }
-    });
-    const freeBackup = freeChannels.then(async (candidates) => {
-      mergeLaterSources(streamKey, store, await measure(candidates, onMeasured));
-    });
-    const backups = Promise.all([directBackup, freeBackup]).then(() => undefined);
     if (resolved.some((source) => !source.unmeasured)) {
       void backups;
     } else {

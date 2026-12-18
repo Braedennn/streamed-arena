@@ -1,27 +1,58 @@
-/** Desired delay once a deep live window is available. */
-export const STEADY_STATE_DELAY_SECONDS = 75;
+export const START_BUFFER_SECONDS = 5;
 
 /** A cold player starts with the window that exists, not the one it wants later. */
-export function liveSyncSeconds(windowSeconds: number, targetDuration: number): number {
+export function liveSyncSeconds(
+  windowSeconds: number,
+  targetDuration: number,
+  startupMaximumSeconds = START_BUFFER_SECONDS,
+): number {
   if (!Number.isFinite(windowSeconds) || windowSeconds <= 0) return targetDuration * 3;
-  const usable = Math.max(targetDuration, windowSeconds - targetDuration);
-  return Math.min(STEADY_STATE_DELAY_SECONDS, usable);
+  // HLS measures delay backwards from the edge. Leave room for at least
+  // one more fragment beyond the opening buffer, including timestamp drift.
+  const opening = startupBufferSeconds(windowSeconds, targetDuration, startupMaximumSeconds);
+  return Math.min(windowSeconds, Math.max(opening + targetDuration, 3 * targetDuration, 15));
 }
 
-/**
- * How much real forward media must be buffered before the first play().
- *
- * A three-segment window starts after roughly two segments are buffered. The
- * old sixty-second target still applies automatically once a deep window is
- * present, but it can no longer make a valid small window impossible to play.
- */
+/** Start after one or two fragments while prefetch fills the remaining reserve. */
 export function startupBufferSeconds(
   windowSeconds: number,
   targetDuration: number,
-  maximumSeconds = 60,
+  maximumSeconds = START_BUFFER_SECONDS,
 ): number {
   if (!Number.isFinite(windowSeconds) || windowSeconds <= 0) return Math.min(maximumSeconds, targetDuration * 2);
-  return Math.min(maximumSeconds, Math.max(1, windowSeconds - targetDuration));
+  return Math.min(maximumSeconds, targetDuration * 2, windowSeconds * 0.6);
+}
+
+/** Monitor the media clock: successful playlist reloads alone don't mean playback. */
+export function watchPlayback(
+  video: HTMLVideoElement,
+  onTimeout: (message: string) => void,
+  pausedByViewer: () => boolean,
+) {
+  let playing = false;
+  let position = video.currentTime;
+  let deadline = performance.now() + 25_000;
+  const started = () => {
+    if (playing) return;
+    playing = true;
+    deadline = performance.now() + 15_000;
+  };
+  video.addEventListener('playing', started);
+  const timer = window.setInterval(() => {
+    const now = performance.now();
+    if (pausedByViewer() || (playing && (video.ended || video.currentTime !== position))) {
+      position = video.currentTime;
+      deadline = now + 15_000;
+    }
+    if (now < deadline) return;
+    stop();
+    onTimeout(playing ? 'The feed stopped responding' : 'The feed did not start');
+  }, 500);
+  function stop() {
+    window.clearInterval(timer);
+    video.removeEventListener('playing', started);
+  }
+  return stop;
 }
 
 /** Contiguous buffered media after the current playback position. */

@@ -17,7 +17,7 @@ import {
 import { MatchLoadingBackdrop } from '@/components/media/MatchLoadingBackdrop';
 import { cn } from '@/lib/utils';
 import { loadVolumePreference, saveVolumePreference } from '@/lib/volume';
-import { liveSyncSeconds, startupBufferSeconds } from '@/lib/playback-startup';
+import { bufferedAheadSeconds, liveSyncSeconds, startupBufferSeconds, START_BUFFER_SECONDS, watchPlayback } from '@/lib/playback-startup';
 import type { Fixture } from '@/lib/types';
 
 interface Level {
@@ -28,6 +28,7 @@ interface Level {
 interface HlsPlayerProps {
   src: string;
   onError?: (message: string) => void;
+  onPlaying?: () => void;
   fixture?: Fixture;
 }
 
@@ -42,10 +43,10 @@ const IDLE_HIDE_MS = 3_000;
  * Treating every one of those as a stall brought the whole control bar back
  * — the player un-idled itself for a hiccup nobody can even see.
  */
-const STALL_GRACE_MS = 800;
+const STALL_GRACE_MS = 2_000;
 const DEFAULT_TARGET_SECONDS = 4;
 
-export function HlsPlayer({ src, onError, fixture }: HlsPlayerProps) {
+export function HlsPlayer({ src, onError, onPlaying, fixture }: HlsPlayerProps) {
   const videoRef = React.useRef<HTMLVideoElement>(null);
   const containerRef = React.useRef<HTMLDivElement>(null);
   const hlsRef = React.useRef<HlsType | null>(null);
@@ -76,8 +77,8 @@ export function HlsPlayer({ src, onError, fixture }: HlsPlayerProps) {
   /** Only mouse-driven devices get the idle behaviour (touch has no cursor). */
   const [finePointer, setFinePointer] = React.useState(true);
   const onErrorRef = React.useRef(onError);
+  const pausedByViewer = React.useRef(false);
   const playWhenBufferedRef = React.useRef<() => void>(() => undefined);
-  const startupBufferRef = React.useRef(startupBufferSeconds(0, DEFAULT_TARGET_SECONDS));
 
   React.useEffect(() => {
     onErrorRef.current = onError;
@@ -85,31 +86,49 @@ export function HlsPlayer({ src, onError, fixture }: HlsPlayerProps) {
 
   React.useEffect(() => {
     let cancelled = false;
+    const video = videoRef.current;
+    if (!video) return;
+    setStarted(false);
+    setStatus('loading');
+    setError(null);
+    const fail = (message: string) => {
+      if (cancelled) return;
+      cancelled = true;
+      stopWatching();
+      hlsRef.current?.destroy();
+      hlsRef.current = null;
+      setError(message);
+      setStatus('error');
+      onErrorRef.current?.(message);
+    };
+    pausedByViewer.current = false;
+    const stopWatching = watchPlayback(video, fail, () => pausedByViewer.current);
 
     const boot = async () => {
-      const video = videoRef.current;
-      if (!video) return;
 
       // Open at the level the user left the last stream at — never at 100%,
       // that is how a new game ends up deafening. The desktop app keeps that
       // level in its own store, so the answer is waited for.
       const preference = await loadVolumePreference();
+      if (cancelled) return;
       video.volume = preference.volume;
       video.muted = preference.muted;
 
-      setStatus('loading');
-      setError(null);
       setLevels([]);
       setLevelIndex(-1);
 
       let startupComplete = false;
+      let openingBuffer = START_BUFFER_SECONDS;
       const playWhenBuffered = () => {
-        if (startupComplete || cancelled || video.buffered.length === 0) return;
-        const forward = video.buffered.end(video.buffered.length - 1) - video.currentTime;
-        if (forward < startupBufferRef.current) return;
+        if (startupComplete || cancelled) return;
+        const forward = bufferedAheadSeconds(video, true);
+        if (forward < openingBuffer) return;
         startupComplete = true;
-        void video.play().catch(() => {
-          if (!cancelled) setStatus('paused');
+        void video.play().catch((cause) => {
+          if (cancelled) return;
+          if (cause.name !== 'NotAllowedError') return fail('The feed could not start.');
+          pausedByViewer.current = true;
+          setStatus('paused');
         });
       };
       playWhenBufferedRef.current = playWhenBuffered;
@@ -127,15 +146,13 @@ export function HlsPlayer({ src, onError, fixture }: HlsPlayerProps) {
           //
           // Low-latency mode asks the player to sit right on the edge, which
           // means every hiccup upstream is a stall on the screen. The player
-          // starts inside the media window that actually exists. The target
-          // grows toward seventy-five seconds as prefetch deepens the window;
-          // a cold three-segment playlist is never asked to contain a minute.
+          // starts inside the media window that actually exists.
           lowLatencyMode: false,
           backBufferLength: 60,
           maxBufferLength: 90,
           maxMaxBufferLength: 240,
           startPosition: -1,
-          liveSyncDurationCount: 3,
+          liveSyncDuration: 15,
           liveSyncOnStallIncrease: 0,
           maxLiveSyncPlaybackRate: 1,
           // There is deliberately no liveMaxLatencyDuration here. A limit
@@ -146,8 +163,7 @@ export function HlsPlayer({ src, onError, fixture }: HlsPlayerProps) {
           // The next fragment is fetched while the current one is still
           // playing, so the buffer never runs down to nothing.
           startFragPrefetch: true,
-          capLevelToPlayerSize: true,
-          abrEwmaDefaultEstimate: 1_000_000,
+          capLevelToPlayerSize: false,
           progressive: false,
         });
         hlsRef.current = hls;
@@ -173,14 +189,10 @@ export function HlsPlayer({ src, onError, fixture }: HlsPlayerProps) {
           const target = data.details.targetduration || DEFAULT_TARGET_SECONDS;
           if (!openingWindowRead) {
             openingWindowRead = true;
-            startupBufferRef.current = startupBufferSeconds(data.details.totalduration, target);
+            openingBuffer = startupBufferSeconds(data.details.totalduration, target);
           }
-          // The reserve grows behind the opening window. Its growth must not
-          // move the first-play threshold away every time another segment is
-          // buffered; only the steady-state live-sync target keeps growing.
-          // Keep the desired steady-state delay without seeking a cold player
-          // seventy-five seconds into a playlist that is only seconds long.
-          hls.config.liveSyncDuration = liveSyncSeconds(data.details.totalduration, target);
+          hls.targetLatency = liveSyncSeconds(data.details.totalduration, target);
+          playWhenBuffered();
         });
 
         // A dead source used to sit behind the spinner forever: startLoad()
@@ -207,11 +219,7 @@ export function HlsPlayer({ src, onError, fixture }: HlsPlayerProps) {
             hls.recoverMediaError();
             return;
           }
-          hls.destroy();
-          const message = 'HLS playback failed — source may be offline.';
-          setError(message);
-          setStatus('error');
-          onErrorRef.current?.(message);
+          fail('HLS playback failed — source may be offline.');
         });
 
         hls.loadSource(src);
@@ -220,23 +228,28 @@ export function HlsPlayer({ src, onError, fixture }: HlsPlayerProps) {
       }
 
       if (video.canPlayType('application/vnd.apple.mpegurl')) {
+        // Native HLS may stop preloading until play() is requested.
+        openingBuffer = 0;
+        video.onerror = () => fail('The live feed could not be loaded.');
         video.src = src;
         playWhenBuffered();
         return;
       }
 
-      setError('This browser cannot decode HLS streams.');
-      setStatus('error');
-      onErrorRef.current?.('This browser cannot decode HLS streams.');
+      fail('This browser cannot decode HLS streams.');
     };
 
-    void boot();
+    void boot().catch(() => fail('The player could not be started.'));
 
     return () => {
       cancelled = true;
+      stopWatching();
       playWhenBufferedRef.current = () => undefined;
       hlsRef.current?.destroy();
       hlsRef.current = null;
+      video.onerror = null;
+      video.removeAttribute('src');
+      video.load();
     };
   }, [src, attempt]);
 
@@ -372,15 +385,19 @@ export function HlsPlayer({ src, onError, fixture }: HlsPlayerProps) {
   const togglePlay = React.useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
+    pausedByViewer.current = !video.paused;
     if (!video.paused) video.pause();
-    else if (started) void video.play();
+    else if (started || status === 'paused') void video.play().catch(() => {
+      pausedByViewer.current = true;
+      setStatus('paused');
+    });
     else playWhenBufferedRef.current();
-  }, [started]);
+  }, [started, status]);
 
   const selectLevel = React.useCallback((index: number) => {
     const hls = hlsRef.current;
     if (!hls) return;
-    hls.currentLevel = index;
+    hls.loadLevel = index;
     setLevelIndex(index);
     setMenuOpen(false);
   }, []);
@@ -440,13 +457,15 @@ export function HlsPlayer({ src, onError, fixture }: HlsPlayerProps) {
         className="h-full w-full bg-black object-contain"
         onClick={togglePlay}
         onPlaying={() => {
+          pausedByViewer.current = false;
           clearStallTimer();
           setStarted(true);
           setStatus('playing');
+          onPlaying?.();
         }}
         onPause={() => {
           clearStallTimer();
-          setStatus('paused');
+          setStatus((value) => value === 'error' ? value : 'paused');
         }}
         onWaiting={noteStall}
         onCanPlay={() => {

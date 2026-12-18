@@ -15,7 +15,7 @@ import type { ServerCandidate } from '@/lib/types';
 import { countdownLabel } from '@/lib/tv-model';
 
 const HEARTBEAT_MS = 10_000;
-const RETRY_MS = 4_000;
+const RETRY_MS = 1_500;
 const FAILOVER_COOLDOWN_MS = 20_000;
 
 function watchSession(): string {
@@ -213,7 +213,7 @@ function TvWatchInner() {
   if (!shown && pool.state === 'refused') {
     return <WatchMessage title={title || 'Coverage unavailable'} message="This match is not carried by the TV scrapers" error />;
   }
-  if (!shown && pool.isError) {
+  if (!shown && (pool.isError || (!pool.isLoading && pool.state === 'unknown' && !isUpcoming))) {
     return <WatchMessage title={title || 'Could not find the match'} message="The local server could not resolve a feed" error onRetry={retry} />;
   }
   if (!shown || !url) {

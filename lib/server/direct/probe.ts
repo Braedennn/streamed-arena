@@ -16,9 +16,11 @@
 import { upstreamPeek, upstreamText } from '@/lib/server/upstream';
 import { looksLikeMedia } from '@/lib/server/media/format';
 import {
+  audioRendition,
   parseVariants,
   qualityOf,
   rankedVariants,
+  type PlaylistAudio,
 } from '@/lib/server/media/playlist';
 
 const MANIFEST_TIMEOUT_MS = 6_000;
@@ -45,6 +47,8 @@ export interface DirectVariant {
   /** The quality as the app names it ("1080p", "720p", ...). */
   readonly quality: string;
   readonly bandwidth: number;
+  /** The default audio rendition paired with this video, when separate. */
+  readonly audio?: PlaylistAudio;
 }
 
 export interface DirectProbe {
@@ -295,6 +299,7 @@ export async function probeCandidate(
           manifestUrl: variant.uri,
           quality: qualityOf(variant.resolution, variant.bandwidth),
           bandwidth: variant.bandwidth,
+          audio: audioRendition(manifest.body, manifest.url, variant.audioGroup ?? '') ?? undefined,
         }))
     : [{ manifestUrl: mediaUrl, quality: 'auto', bandwidth: 0 }];
 

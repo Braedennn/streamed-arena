@@ -23,9 +23,10 @@ import {
   type DirectCandidate,
 } from '@/lib/server/direct/carriers';
 import { probeCandidate } from '@/lib/server/direct/probe';
+import type { PlaylistAudio } from '@/lib/server/media/playlist';
 
 const PAGE_TIMEOUT_MS = 8_000;
-const CACHE_TTL_MS = 20_000;
+const CACHE_TTL_MS = 10_000;
 const PAGE_CACHE_TTL_MS = 60_000;
 const MAX_PROBES = 4;
 
@@ -36,6 +37,8 @@ export interface DirectSource {
   readonly title: string;
   /** The manifest the app pulls. */
   readonly manifestUrl: string;
+  /** Separate audio associated with this rendition by the master playlist. */
+  readonly audio?: PlaylistAudio;
   readonly referers: readonly string[];
   readonly quality: string;
   readonly latencyMs: number;
@@ -298,6 +301,7 @@ async function resolve(matchId: string): Promise<DirectResolution> {
         carrierLabel: candidate.carrierLabel,
         title: candidate.title,
         manifestUrl: variant.manifestUrl,
+        audio: variant.audio,
         referers: candidate.referers,
         quality: variant.quality,
         latencyMs: probe.latencyMs,

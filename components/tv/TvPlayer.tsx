@@ -6,7 +6,7 @@ import type HlsType from 'hls.js';
 import { tvGoBack } from './SpatialNav';
 import type { TvGame } from './TvGameCard';
 import { TvMatchBackdrop } from './TvMatchBackdrop';
-import { bufferedAheadSeconds, liveSyncSeconds, startupBufferSeconds } from '@/lib/playback-startup';
+import { bufferedAheadSeconds, liveSyncSeconds, startupBufferSeconds, START_BUFFER_SECONDS, watchPlayback } from '@/lib/playback-startup';
 
 interface TvPlayerProps {
   src: string;
@@ -18,12 +18,7 @@ interface TvPlayerProps {
 }
 
 const CONTROLS_MS = 4_000;
-const STALL_GRACE_MS = 10_000;
-const STARTUP_TIMEOUT_MS = 30_000;
-const PLAY_PENDING_TIMEOUT_MS = 8_000;
-// Leave headroom below the TV's sixty-second forward-buffer cap. Requiring
-// the cap itself can pause a deep live stream forever at time zero.
-const START_BUFFER_SECONDS = 20;
+const STALL_GRACE_MS = 2_000;
 
 export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }: TvPlayerProps) {
   const videoRef = React.useRef<HTMLVideoElement>(null);
@@ -32,6 +27,8 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
   const [controls, setControls] = React.useState(true);
   const [controlsAge, setControlsAge] = React.useState(0);
   const [startupAttempt, setStartupAttempt] = React.useState(0);
+  const retriedRef = React.useRef(false);
+  React.useEffect(() => { retriedRef.current = false; }, [src]);
   const onErrorRef = React.useRef(onError);
   const onPlayingRef = React.useRef(onPlaying);
   const lastPointerWake = React.useRef(0);
@@ -92,59 +89,44 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
     let recoveries = 0;
     let failureReported = false;
     let recoveryTimer: number | null = null;
-    let playRequestedAt = 0;
-    const startedAt = Date.now();
-    let startupWatchdog: number | null = null;
     setStatus('loading');
     setError(null);
     hasPlayedRef.current = false;
     userPausedRef.current = false;
     startupBufferRef.current = START_BUFFER_SECONDS;
 
-    // Chromium can leave play() pending forever without emitting an error,
-    // even when a complete opening buffer exists. A pending promise is not a
-    // playable feed: bound the whole opening and rebuild the HLS session when
-    // necessary instead of leaving the match on its starting screen forever.
-    startupWatchdog = window.setInterval(() => {
-      if (cancelled || userPausedRef.current) return;
-      if (hasPlayedRef.current) {
-        if (startupWatchdog !== null) window.clearInterval(startupWatchdog);
-        startupWatchdog = null;
-        return;
-      }
-      const age = Date.now() - startedAt;
-      const playPending = playRequestedAt > 0 && Date.now() - playRequestedAt >= PLAY_PENDING_TIMEOUT_MS;
-      if (!playPending && age < STARTUP_TIMEOUT_MS) return;
-      if (startupWatchdog !== null) window.clearInterval(startupWatchdog);
-      startupWatchdog = null;
-      onErrorRef.current?.('The feed did not start');
-      setStartupAttempt((attempt) => attempt + 1);
-    }, 1_000);
-
     const fail = (message: string) => {
       if (cancelled) return;
-      if (startupWatchdog !== null) window.clearInterval(startupWatchdog);
-      startupWatchdog = null;
+      cancelled = true;
+      stopWatching();
+      hls?.destroy();
+      hls = null;
       setStatus('error');
       setError(message);
     };
+    const stopWatching = watchPlayback(video, (message) => {
+      if (cancelled) return;
+      if (retriedRef.current) return fail(message);
+      retriedRef.current = true;
+      if (!failureReported) onErrorRef.current?.(message);
+      setStartupAttempt((attempt) => attempt + 1);
+    }, () => userPausedRef.current);
 
     const play = () => {
       if (cancelled || userPausedRef.current) return;
-      void video.play().catch(() => {
-        if (!cancelled && !userPausedRef.current) setStatus('paused');
+      void video.play().catch((cause) => {
+        if (cancelled || userPausedRef.current) return;
+        if (cause.name === 'NotAllowedError') userPausedRef.current = true;
+        setStatus('paused');
       });
     };
 
     let startupComplete = false;
     const playWhenBuffered = () => {
-      if (startupComplete || cancelled || video.buffered.length === 0) return;
+      if (startupComplete || cancelled) return;
       const forward = bufferedAheadSeconds(video, true);
-      // A playlist is only a promise of media. Wait until the bytes themselves
-      // are buffered so the opening minute cannot immediately run dry.
       if (forward < startupBufferRef.current) return;
       startupComplete = true;
-      playRequestedAt = Date.now();
       play();
     };
     playWhenBufferedRef.current = playWhenBuffered;
@@ -189,6 +171,7 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
     };
 
     const attachNative = () => {
+      startupBufferRef.current = 0;
       video.src = src;
       video.onerror = () => scheduleRecovery(() => {
         video.load();
@@ -215,12 +198,11 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
           // playing there is no maximum-latency seek, playback-rate catch-up,
           // or stall-based target movement: the chosen delay simply stays put.
           startPosition: -1,
-          liveSyncDuration: 75,
+          liveSyncDuration: 15,
           liveSyncOnStallIncrease: 0,
           maxLiveSyncPlaybackRate: 1,
           startFragPrefetch: true,
-          capLevelToPlayerSize: true,
-          abrEwmaDefaultEstimate: 1_000_000,
+          capLevelToPlayerSize: false,
           progressive: false,
         });
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -232,9 +214,9 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
           const target = data.details.targetduration || 4;
           if (!openingWindowRead) {
             openingWindowRead = true;
-            startupBufferRef.current = startupBufferSeconds(data.details.totalduration, target, START_BUFFER_SECONDS);
+            startupBufferRef.current = startupBufferSeconds(data.details.totalduration, target);
           }
-          if (hls) hls.config.liveSyncDuration = liveSyncSeconds(data.details.totalduration, target);
+          if (hls) hls.targetLatency = liveSyncSeconds(data.details.totalduration, target);
           playWhenBuffered();
         });
         hls.on(Hls.Events.FRAG_BUFFERED, playWhenBuffered);
@@ -267,8 +249,7 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
 
     return () => {
       cancelled = true;
-      if (startupWatchdog !== null) window.clearInterval(startupWatchdog);
-      startupWatchdog = null;
+      stopWatching();
       if (recoveryTimer !== null) window.clearTimeout(recoveryTimer);
       recoveryTimer = null;
       playWhenBufferedRef.current = () => undefined;
@@ -313,6 +294,8 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
     if (stallTimer.current !== null) window.clearTimeout(stallTimer.current);
     stallTimer.current = null;
     hasPlayedRef.current = true;
+    userPausedRef.current = false;
+    retriedRef.current = false;
     setError(null);
     setStatus('playing');
     onPlayingRef.current?.();
@@ -381,10 +364,14 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
       ) : null}
 
       {status === 'error' ? (
-        <div className="pointer-events-none absolute inset-0 grid place-items-center bg-[#08090c]/95 px-10 text-center" role="alert">
+        <div className="absolute inset-0 grid place-items-center bg-[#08090c]/95 px-10 text-center" role="alert">
           <div className="max-w-md">
             <p className="font-display text-2xl font-semibold tracking-tight text-white">{error ?? 'The feed went away'}</p>
-            <p className="mt-3 text-sm leading-relaxed text-white/40">Trying the next available feed automatically.</p>
+            <button autoFocus className="mt-5 rounded bg-white px-5 py-3 text-black focus:ring-4 focus:ring-red-500" onClick={() => {
+              retriedRef.current = false;
+              onErrorRef.current?.('Retry feed');
+              setStartupAttempt((attempt) => attempt + 1);
+            }}>Retry feed</button>
           </div>
         </div>
       ) : null}

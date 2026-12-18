@@ -1,7 +1,9 @@
 // The quality the personal server opens, checked without a network.
 import assert from 'node:assert/strict';
 import {
+  audioRendition,
   bestVariant,
+  buildLocalMasterPlaylist,
   buildLocalPlaylist,
   parsePlaylist,
   parseVariants,
@@ -61,8 +63,8 @@ assert.equal(variants[0]?.bandwidth, 8_000_000, 'peak bandwidth is not average b
 assert.equal(variants[0]?.uri, 'https://example.test/path/720.m3u8');
 assert.equal(
   bestVariant(variants)?.uri,
-  'https://example.test/path/2160.m3u8',
-  'the sharpest picture wins',
+  'https://example.test/path/1080-fast.m3u8',
+  'Full HD is preferred over UHD for live playback',
 );
 assert.equal(
   bestVariant(variants.filter((variant) => variant.resolution !== '3840x2160'))?.uri,
@@ -79,10 +81,31 @@ assert.equal(
 );
 assert.deepEqual(
   rankedVariants(variants).map((variant) => variant.resolution),
-  ['3840x2160', '1920x1080', '1920x1080', '1280x720'],
+  ['1920x1080', '1920x1080', '3840x2160', '1280x720'],
 );
 assert.equal(qualityOf('1920x1080', 4000000), '1080p');
 assert.equal(qualityOf('', 4000000), '1080p');
+
+const audioMaster = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio_0",NAME="English",LANGUAGE="eng",CHANNELS="2",DEFAULT=YES,AUTOSELECT=YES,URI="audio.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=7000000,RESOLUTION=1920x1080,AUDIO="audio_0"
+video.m3u8
+`;
+const variantsWithAudio = parseVariants(audioMaster, 'https://example.test/live/master.m3u8');
+assert.equal(variantsWithAudio[0]?.audioGroup, 'audio_0', 'the video keeps its master audio association');
+const english = audioRendition(audioMaster, 'https://example.test/live/master.m3u8', 'audio_0');
+assert.equal(english?.uri, 'https://example.test/live/audio.m3u8');
+assert.equal(english?.name, 'English');
+assert.equal(audioRendition(audioMaster, 'https://example.test/live/master.m3u8', 'missing'), null);
+const localMaster = buildLocalMasterPlaylist({
+  channelId: 'match__src',
+  audioChannelId: 'match-audio__src',
+  audio: english,
+  bandwidth: 7_000_000,
+});
+assert.ok(localMaster.includes('URI="/api/media/manifest?channel=match-audio__src"'));
+assert.ok(localMaster.includes('/api/media/manifest?channel=match__src&media=1'));
+assert.equal(localMaster.includes('https://example.test'), false, 'the local master names no third-party host');
 
 const sparseClock = parsePlaylist(`#EXTM3U
 #EXT-X-MEDIA-SEQUENCE:74514
@@ -191,11 +214,18 @@ assert.equal(sticky.generation, promotedGeneration + 1, 'rank changes do not cut
 assert.equal(currentUpstream(sticky)?.serverId, 'strmfree-cdn', 'the playing door is sticky');
 
 assert.equal(INITIAL_PUBLISHED_SEGMENTS, 3, 'the initial publication threshold defaults to three');
-assert.equal(startupBufferSeconds(12, 4), 8, 'three cold segments need only their usable forward buffer');
-assert.equal(startupBufferSeconds(80, 4), 60, 'a deep desktop window retains the sixty-second startup target');
-assert.equal(startupBufferSeconds(80, 4, 20), 20, 'the TV startup target leaves headroom below its forward-buffer cap');
-assert.equal(liveSyncSeconds(12, 4), 8, 'cold live sync fits the available window');
-assert.equal(liveSyncSeconds(80, 4), 75, 'a deep window retains the steady-state delay');
+assert.equal(liveSyncSeconds(12, 4), 12, 'a cold window starts three fragments behind the edge');
+assert.equal(liveSyncSeconds(160, 4), 15, 'a deep cache does not add a minute of live delay');
+for (const duration of [0.5, 1, 2, 4, 6, 10]) {
+  for (const count of [3, 4, 8, 40]) {
+    const window = duration * count;
+    const delay = liveSyncSeconds(window, duration);
+    const opening = startupBufferSeconds(window, duration);
+    assert.ok(delay <= window, 'the start is inside the playlist');
+    assert.ok(delay >= opening + duration, 'a full segment of headroom exists before the live edge');
+    assert.ok(opening > 0 && opening <= Math.min(5, duration * 2), 'no wait for a third download');
+  }
+}
 
 const videoWithBuffer = (currentTime, ranges) => ({
   currentTime,
@@ -377,14 +407,14 @@ assert.deepEqual(preserved.map((entry) => entry.appSequence), [0, 1, 2], 'the pl
 holdSegment(playedDuplicates, heldSegment(8));
 assert.ok(playedDuplicates.lastSegmentAt > 1_234, 'a genuinely newer live edge restarts the stall clock');
 for (const sequence of [10, 11, 12]) {
-  holdSegment(playedDuplicates, { ...heldSegment(sequence), name: `${sequence}-1-segment.ts` });
+  holdSegment(playedDuplicates, { ...heldSegment(sequence), name: `${sequence}-0-segment.ts` });
 }
 assert.deepEqual(
   publishableWindow(playedDuplicates).map((entry) => entry.segment.sequence),
   [5, 6, 7, 8],
-  'a future run behind a gap does not discard the established forward window',
+  'a future run behind a same-feed gap does not discard the established forward window',
 );
-holdSegment(playedDuplicates, { ...heldSegment(9), name: '9-1-segment.ts' });
+holdSegment(playedDuplicates, { ...heldSegment(9), name: '9-0-segment.ts' });
 const acrossGap = publishableWindow(playedDuplicates);
 assert.deepEqual(acrossGap.map((entry) => entry.segment.sequence), [5, 6, 7, 8, 9, 10, 11, 12], 'filling the gap joins the replacement generation');
 assert.deepEqual(acrossGap.map((entry) => entry.appSequence), [0, 1, 2, 3, 4, 5, 6, 7], 'forward recovery keeps every app sequence monotonic');
@@ -395,12 +425,12 @@ const permanentGap = ensureChannel({ streamKey: 'permanent-gap-window-check', sl
 for (const sequence of [5, 6, 7]) holdSegment(permanentGap, heldSegment(sequence));
 const permanentPrefix = publishableWindow(permanentGap);
 for (const sequence of [10, 11, 12]) {
-  holdSegment(permanentGap, { ...heldSegment(sequence), name: `${sequence}-1-segment.ts` });
+  holdSegment(permanentGap, { ...heldSegment(sequence), name: `${sequence}-0-segment.ts` });
 }
 assert.deepEqual(
   publishableWindow(permanentGap).map((entry) => entry.segment.sequence),
   [5, 6, 7],
-  'a later run gets a bounded chance to join the established window',
+  'a same-feed hole gets a bounded chance to join the established window',
 );
 assert.ok(permanentGap.publishGapAt > 0, 'a separated later run starts the gap recovery clock');
 permanentGap.publishGapAt = Date.now() - 13_000;
@@ -424,6 +454,16 @@ assert.deepEqual(
   [3, 4, 5],
   'pruning after gap recovery leaves the replacement numbering stable',
 );
+
+const switchedGap = ensureChannel({ streamKey: 'failover-gap-window-check', slot: 'match', quality: '1080p' });
+for (const sequence of [5, 6, 7]) holdSegment(switchedGap, heldSegment(sequence));
+assert.deepEqual(publishableWindow(switchedGap).map((entry) => entry.segment.sequence), [5, 6, 7]);
+for (const sequence of [10, 11, 12]) {
+  holdSegment(switchedGap, { ...heldSegment(sequence), name: `${sequence}-1-segment.ts` });
+}
+const switched = publishableWindow(switchedGap);
+assert.deepEqual(switched.map((entry) => entry.segment.sequence), [10, 11, 12], 'a complete replacement feed cuts over without the same-feed hole grace period');
+assert.ok(switched.every((entry) => entry.appSequence >= 3), 'an immediate feed cut keeps application sequences monotonic');
 
 const prunedDuplicates = ensureChannel({ streamKey: 'pruned-duplicate-window-check', slot: 'match', quality: '1080p' });
 for (const sequence of [5, 6, 7]) holdSegment(prunedDuplicates, heldSegment(sequence));

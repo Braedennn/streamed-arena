@@ -101,6 +101,7 @@ export function upstreamOf(source: ResolvedSource): ChannelUpstream | null {
   return {
     serverId: `source-${source.id}`,
     manifestUrl: candidate.manifestUrl,
+    audio: candidate.audio,
     referers: candidate.referers,
     requestHeaders: candidate.requestHeaders,
     guardExternal: candidate.guardExternal,
@@ -247,6 +248,7 @@ export async function resolveUpstreams(
     const directUpstreams: ChannelUpstream[] = directSources.map((source, index) => ({
       serverId: `direct-${index}`,
       manifestUrl: source.manifestUrl,
+      audio: source.audio,
       referers: source.referers,
       personal: false,
       direct: true,
@@ -351,6 +353,7 @@ export async function refreshUpstream(
     const refreshed: ChannelUpstream = {
       ...current,
       manifestUrl: source.manifestUrl,
+      audio: source.audio,
       referers: source.referers,
       quality: source.quality,
       label: source.title || source.carrierLabel,

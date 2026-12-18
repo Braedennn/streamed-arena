@@ -59,6 +59,14 @@ function segmentsOf(playlist) {
     .filter((line) => line.trim() && !line.trim().startsWith('#'));
 }
 
+async function mediaPlaylist(playlist) {
+  if (!playlist.includes('#EXT-X-STREAM-INF')) return playlist;
+  const variant = segmentsOf(playlist)[0];
+  if (!variant) return playlist;
+  const response = await fetch(`${BASE}${variant}`);
+  return response.ok ? response.text() : playlist;
+}
+
 (async () => {
   const live = await liveMatches();
   if (live.length === 0) {
@@ -144,6 +152,7 @@ function segmentsOf(playlist) {
       await new Promise((resolve) => setTimeout(resolve, 5000));
       continue;
     }
+    playlist = await mediaPlaylist(playlist);
     segmentLines = segmentsOf(playlist);
     const sequence = Number(playlist.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/)?.[1] ?? -1);
     // The live edge of the server's window: the newest segment it holds.

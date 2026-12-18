@@ -35,6 +35,27 @@ export function looksLikeMedia(head: Buffer): boolean {
   return embeddedTransportStream(head) !== null;
 }
 
+/** True for an audio rendition, including a raw ADTS/AAC segment. */
+export function looksLikeAudio(head: Buffer): boolean {
+  if (looksLikeMedia(head)) return true;
+  if (head.length < 7) return false;
+  // ADTS starts with twelve sync bits and a zero layer field. A short ID3
+  // prefix is also legal before the first AAC frame.
+  const adts = (offset: number): boolean =>
+    offset + 7 <= head.length &&
+    head[offset] === 0xff &&
+    (head[offset + 1]! & 0xf6) === 0xf0;
+  if (adts(0)) return true;
+  if (head.length > 10 && head.subarray(0, 3).toString('latin1') === 'ID3') {
+    const size = ((head[6]! & 0x7f) << 21) |
+      ((head[7]! & 0x7f) << 14) |
+      ((head[8]! & 0x7f) << 7) |
+      (head[9]! & 0x7f);
+    return adts(10 + size);
+  }
+  return false;
+}
+
 /**
  * True when a transport stream starts here.
  *

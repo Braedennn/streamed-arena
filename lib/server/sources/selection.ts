@@ -10,11 +10,30 @@ export interface StartupSelection<T extends StartupSource> {
   readonly timedOut: boolean;
 }
 
-export const FALLBACK_DELAY_MS = 2_500;
-export const HD_PREFERENCE_MS = 7_000;
-export const SOURCE_STARTUP_DEADLINE_MS = 15_000;
+export const FALLBACK_DELAY_MS = 750;
+export const HD_PREFERENCE_MS = 3_500;
+export const SOURCE_STARTUP_DEADLINE_MS = 10_000;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** A slow auxiliary lookup cannot extend the shared startup deadline. */
+export async function withinStartup<T>(
+  lookup: Promise<T>,
+  fallback: T,
+  timeoutMs = HD_PREFERENCE_MS,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      lookup,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs, fallback);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 function qualityHeight(quality: string | undefined): number {
   const text = quality?.trim() ?? '';

@@ -17,7 +17,7 @@ import {
   touchChannel,
 } from '@/lib/server/media/channels';
 import { ensureIngest } from '@/lib/server/media/ingest';
-import { buildLocalPlaylist } from '@/lib/server/media/playlist';
+import { buildLocalMasterPlaylist, buildLocalPlaylist } from '@/lib/server/media/playlist';
 import { resolveUpstreams } from '@/lib/server/media/upstream';
 
 export const runtime = 'nodejs';
@@ -31,7 +31,7 @@ const CHANNEL = /^[a-zA-Z0-9._-]{1,160}$/;
  * told "too late" retries, and the retry costs more than the wait.
  */
 const WARMUP_WAIT_MS = 8_000;
-const POLL_MS = 150;
+const POLL_MS = 75;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -100,6 +100,25 @@ export async function GET(request: Request) {
         headers: { 'retry-after': '1' },
       },
     );
+  }
+
+  if (channel.audio && searchParams.get('media') !== '1') {
+    const bytes = window.reduce((total, entry) => total + entry.segment.bytes, 0);
+    const seconds = window.reduce((total, entry) => total + entry.segment.duration, 0);
+    const playlist = buildLocalMasterPlaylist({
+      channelId: channel.id,
+      audioChannelId: channel.audio.channelId,
+      audio: channel.audio.rendition,
+      bandwidth: seconds > 0 ? bytes * 8 / seconds : 1_000_000,
+    });
+    return new Response(playlist, {
+      status: 200,
+      headers: {
+        'content-type': 'application/vnd.apple.mpegurl',
+        'cache-control': 'no-store',
+        'access-control-allow-origin': '*',
+      },
+    });
   }
 
   // The app's own numbering: continuous even when the upstream's jumps.

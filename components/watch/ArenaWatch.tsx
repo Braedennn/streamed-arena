@@ -49,6 +49,7 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
   const [reloadToken, setReloadToken] = React.useState(0);
   /** The timer that asks the player to try again after a hiccup. */
   const retryTimerRef = React.useRef<number | null>(null);
+  const retriedRef = React.useRef(false);
   /**
    * The last server the pool actually named, kept between polls.
    *
@@ -72,6 +73,8 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
   React.useEffect(() => {
     setEverReady(false);
     lastGoodServerRef.current = null;
+    retriedRef.current = false;
+    setFailedDirectIds([]);
   }, [fixture.id]);
 
   React.useEffect(
@@ -81,7 +84,7 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
         retryTimerRef.current = null;
       }
     },
-    [],
+    [fixture.id],
   );
 
   const healthyDirect = React.useMemo(
@@ -117,27 +120,14 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
     if (shownServer?.state === 'ready') setEverReady(true);
   }, [shownServer?.state]);
 
-  // A server that comes back to life is tried again.
-  //
-  // The failure list is a list of servers that were down when the player
-  // gave up on them. A feed that comes back — the provider switched it on
-  // late, or the app's server fetched it after a hiccup — has to be tried
-  // again, and the player has to be remounted to ask for it.
-  React.useEffect(() => {
-    if (failedDirectIds.length === 0) return;
-    const recovered = failedDirectIds.some((id) => {
-      const server = pool.servers.find((entry) => entry.id === id);
-      return server && server.state !== 'error';
-    });
-    if (!recovered) return;
-    setFailedDirectIds((previous) =>
-      previous.filter((id) => {
-        const server = pool.servers.find((entry) => entry.id === id);
-        return server ? server.state === 'error' : false;
-      }),
-    );
-    setReloadToken((value) => value + 1);
-  }, [pool.servers, failedDirectIds]);
+  // A cached 'ready' row isn't evidence of recovery. Reset the failover
+  // budget only after a player actually starts, without remounting it.
+  const handlePlaying = React.useCallback(() => {
+    retriedRef.current = false;
+    if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+    retryTimerRef.current = null;
+    setFailedDirectIds((previous) => previous.length ? [] : previous);
+  }, []);
 
   // The app's own server starts fetching the feed as soon as the page is
   // open, so the first playlist is there when the player asks for it. When
@@ -213,11 +203,17 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
       setActiveDirectId(next.id);
       return;
     }
-    if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+    if (retriedRef.current) return;
+    retriedRef.current = true;
+    if (directServer.channelId) {
+      void fetch(`/api/media/status?channel=${encodeURIComponent(directServer.channelId)}&drop=current`, {
+        method: 'POST', signal: AbortSignal.timeout(8_000),
+      }).catch(() => undefined);
+    }
     retryTimerRef.current = window.setTimeout(() => {
       retryTimerRef.current = null;
       setReloadToken((value) => value + 1);
-    }, 4_000);
+    }, 1_000);
   }, [directServer, healthyDirect, pool]);
 
   return (
@@ -276,6 +272,7 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
               src={effectiveUrl}
               fixture={fixture}
               onError={handlePlaybackError}
+              onPlaying={handlePlaying}
             />
           )}
         </div>

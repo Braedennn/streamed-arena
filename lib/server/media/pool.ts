@@ -51,11 +51,12 @@ import { noteFeedCount } from '@/lib/server/sources/counts';
 import { verifiedOf } from '@/lib/server/sources/verified';
 import { upstreamOf } from '@/lib/server/media/upstream';
 import { AUTO, choiceFor, setChoice } from '@/lib/server/media/choice';
+import { withinStartup } from '@/lib/server/sources/selection';
 import type { ServerCandidate } from '@/lib/types';
 
 const QUALITY_WEIGHT: Record<string, number> = {
-  '2160p': 40,
-  '1080p': 30,
+  '2160p': 30,
+  '1080p': 40,
   '720p': 20,
   '540p': 10,
 };
@@ -324,6 +325,7 @@ export async function resolvePersonalPool(
     const upstreams: ChannelUpstream[] = directSources.map((source, index) => ({
       serverId: `direct-${index}`,
       manifestUrl: source.manifestUrl,
+      audio: source.audio,
       referers: source.referers,
       personal: false,
       direct: true,
@@ -415,10 +417,14 @@ export async function resolvePersonalPool(
   //
   // STRMfree remains available in the TV's scraper-preferred mode: it is the
   // primary measured service, with the mirror and direct carriers behind it.
+  const primary = isProviderMatch(streamKey).then((known) =>
+    known ? resolveServers(streamKey) : Promise.resolve<ResolvedPool | null>(null),
+  ).catch(() => null);
   const [pool, resolution] = await Promise.all([
-    isProviderMatch(streamKey).then((known) =>
-      known ? resolveServers(streamKey) : Promise.resolve<ResolvedPool | null>(null),
-    ),
+    // resolveServers keeps running and fills its own cache after this grace
+    // period. A healthy direct or API feed can open now; the primary joins on
+    // a later health check instead of adding its full lookup time to startup.
+    withinStartup(primary, null),
     resolveMatchSources(streamKey),
   ]);
 
@@ -482,6 +488,7 @@ export function applyChoice(streamKey: string, service: string): boolean {
   const wanted = setChoice(streamKey, service);
   let applied = false;
   for (const channel of channelsForStream(streamKey)) {
+    if (channel.slot.endsWith('-audio')) continue;
     if (wanted === AUTO) applied = preferBest(channel) || applied;
     else applied = preferService(channel, wanted) || applied;
   }

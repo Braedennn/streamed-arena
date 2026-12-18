@@ -4,12 +4,33 @@ import { createRequire } from 'node:module';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { createCipheriv } from 'node:crypto';
-import { selectStartupSources } from '../lib/server/sources/selection.ts';
+import {
+  FALLBACK_DELAY_MS,
+  HD_PREFERENCE_MS,
+  SOURCE_STARTUP_DEADLINE_MS,
+  selectStartupSources,
+  withinStartup,
+} from '../lib/server/sources/selection.ts';
 import { safeExternalUrl } from '../lib/server/outbound.ts';
 
 const require = createRequire(import.meta.url);
 const source = (id, quality = '1080p', score = 100) => ({ id, quality, score, unmeasured: false });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+assert.equal(FALLBACK_DELAY_MS, 750, 'fallback discovery starts promptly after a click');
+assert.equal(HD_PREFERENCE_MS, 3_500, 'native HD retains a short preference window');
+assert.equal(SOURCE_STARTUP_DEADLINE_MS, 10_000, 'source discovery has a bounded ten-second outcome');
+
+{
+  let finishLatePrimary;
+  const latePrimary = new Promise((resolve) => { finishLatePrimary = resolve; });
+  const started = Date.now();
+  const early = await withinStartup(latePrimary, null, 25);
+  assert.equal(early, null, 'a slow primary pool yields to another playable resolver');
+  assert.ok(Date.now() - started < 75, 'the primary pool grace period is bounded');
+  finishLatePrimary({ servers: ['late-primary'], state: 'ready' });
+  assert.equal((await latePrimary).servers[0], 'late-primary', 'the late primary still finishes for its cache');
+}
 
 {
   let fallbackCalls = 0;
@@ -381,8 +402,8 @@ assert.equal(parsed[0].source.userAgent, 'PlaylistAgent/2.0');
   mocks['@/lib/server/sources/selection'].selectStartupSources = selectStartupSources;
   const clickedAt = Date.now();
   await module.exports.resolveMatchSources('delayed-metadata-check');
-  assert.ok(preparedAt - clickedAt >= 2_300, 'the clicked fallback does not start before its delay');
-  assert.ok(preparedAt - clickedAt < 3_400, 'slow match metadata does not postpone the clicked AK47 catalog');
+  assert.ok(preparedAt - clickedAt >= 650, 'the clicked fallback does not start before its delay');
+  assert.ok(preparedAt - clickedAt < 1_600, 'slow match metadata does not postpone the clicked AK47 catalog');
 
   const coldEvent = {
     id: 'cold-football',

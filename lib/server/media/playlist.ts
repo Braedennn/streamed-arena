@@ -105,7 +105,7 @@ export function withSegmentNames(parsed: ParsedPlaylist, generation: number): Pa
 function attribute(tag: string, name: string): string | null {
   const quoted = new RegExp(`${name}="([^"]*)"`, 'i').exec(tag);
   if (quoted?.[1]) return quoted[1];
-  const bare = new RegExp(`(?:^|,)${name}=([^,\\s]+)`, 'i').exec(tag);
+  const bare = new RegExp(`(?:^|[,:])${name}=([^,\\s]+)`, 'i').exec(tag);
   return bare?.[1] ?? null;
 }
 
@@ -226,12 +226,22 @@ export function parsePlaylist(body: string, baseUrl: string): ParsedPlaylist {
 /* The list of qualities                                               */
 /* ------------------------------------------------------------------ */
 
+/** One alternate audio rendition of a master playlist. */
+export interface PlaylistAudio {
+  readonly uri: string;
+  readonly groupId: string;
+  readonly name: string;
+  readonly language?: string;
+  readonly channels?: string;
+}
+
 /** One quality of a master playlist. */
 export interface PlaylistVariant {
   /** The media playlist of this quality. */
   readonly uri: string;
   readonly bandwidth: number;
   readonly resolution: string;
+  readonly audioGroup?: string;
 }
 
 /**
@@ -258,6 +268,7 @@ export function parseVariants(body: string, baseUrl: string): PlaylistVariant[] 
         0,
     );
     const resolution = line.match(/(?:^|[,:])RESOLUTION=(\d+x\d+)/i)?.[1] ?? '';
+    const audioGroup = attribute(line, 'AUDIO') ?? undefined;
 
     // The URI is on the next line that is not a tag.
     let uri = '';
@@ -275,6 +286,7 @@ export function parseVariants(body: string, baseUrl: string): PlaylistVariant[] 
         uri: new URL(uri, baseUrl).toString(),
         bandwidth,
         resolution,
+        audioGroup,
       });
     } catch {
       // A line that is not an address is not a quality.
@@ -282,6 +294,38 @@ export function parseVariants(body: string, baseUrl: string): PlaylistVariant[] 
   }
 
   return variants;
+}
+
+/** The default external audio track paired with a video variant. */
+export function audioRendition(
+  body: string,
+  baseUrl: string,
+  groupId: string,
+): PlaylistAudio | null {
+  if (!groupId) return null;
+  const renditions: (PlaylistAudio & { preferred: boolean })[] = [];
+  for (const raw of body.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line.startsWith('#EXT-X-MEDIA:') || attribute(line, 'TYPE') !== 'AUDIO') continue;
+    if (attribute(line, 'GROUP-ID') !== groupId) continue;
+    const rawUri = attribute(line, 'URI');
+    if (!rawUri) continue;
+    const uri = resolveUri(rawUri, baseUrl);
+    if (!uri) continue;
+    renditions.push({
+      uri,
+      groupId,
+      name: attribute(line, 'NAME') ?? 'Audio',
+      language: attribute(line, 'LANGUAGE') ?? undefined,
+      channels: attribute(line, 'CHANNELS') ?? undefined,
+      preferred: attribute(line, 'DEFAULT') === 'YES' || attribute(line, 'AUTOSELECT') === 'YES',
+    });
+  }
+  renditions.sort((a, b) => Number(b.preferred) - Number(a.preferred));
+  const selected = renditions[0];
+  if (!selected) return null;
+  const { preferred: _preferred, ...rendition } = selected;
+  return rendition;
 }
 
 /** The quality a resolution amounts to. */
@@ -305,7 +349,7 @@ function heightOf(variant: PlaylistVariant): number {
 }
 
 /**
- * The qualities, sharpest first.
+ * Prefer a declared Full HD stream to the extra bandwidth of UHD.
  *
  * Resolution leads. A 720p rendition with a higher advertised bitrate is
  * still a 720p picture, and a missing bandwidth must not make playlist order
@@ -314,12 +358,13 @@ function heightOf(variant: PlaylistVariant): number {
 export function rankedVariants(
   variants: readonly PlaylistVariant[],
 ): PlaylistVariant[] {
+  const fullHD = (variant: PlaylistVariant) => Number(variant.resolution.endsWith('x1080'));
   return [...variants].sort(
-    (a, b) => heightOf(b) - heightOf(a) || b.bandwidth - a.bandwidth,
+    (a, b) => fullHD(b) - fullHD(a) || heightOf(b) - heightOf(a) || b.bandwidth - a.bandwidth,
   );
 }
 
-/** Picks the sharpest quality the app hosts. */
+/** Picks the preferred quality the app hosts. */
 export function bestVariant(
   variants: readonly PlaylistVariant[],
 ): PlaylistVariant | undefined {
@@ -360,6 +405,30 @@ export function keyUrl(channelId: string, name: string): string {
 /** The feed generation encoded by withSegmentNames. */
 function generationOf(segment: HeldSegment): number {
   return Number(/^-?\d+-(\d+)-/.exec(segment.name)?.[1] ?? 0);
+}
+
+export interface LocalMasterPlaylistOptions {
+  readonly channelId: string;
+  readonly audioChannelId: string;
+  readonly audio: PlaylistAudio;
+  readonly bandwidth: number;
+}
+
+/** A local master playlist joining a video and its separately cached audio. */
+export function buildLocalMasterPlaylist(options: LocalMasterPlaylistOptions): string {
+  const quote = (value: string) => value.replace(/["\r\n]/g, '');
+  const audioUrl = `/api/media/manifest?channel=${encodeURIComponent(options.audioChannelId)}`;
+  const videoUrl = `/api/media/manifest?channel=${encodeURIComponent(options.channelId)}&media=1`;
+  const language = options.audio.language ? `,LANGUAGE="${quote(options.audio.language)}"` : '';
+  const channels = options.audio.channels ? `,CHANNELS="${quote(options.audio.channels)}"` : '';
+  return [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="arena-audio",NAME="${quote(options.audio.name)}"${language}${channels},DEFAULT=YES,AUTOSELECT=YES,URI="${audioUrl}"`,
+    `#EXT-X-STREAM-INF:BANDWIDTH=${Math.max(1, Math.round(options.bandwidth))},AUDIO="arena-audio"`,
+    videoUrl,
+    '',
+  ].join('\n');
 }
 
 /**

@@ -76,7 +76,10 @@ export async function GET(request: Request) {
   }
 
   const headers = new Headers();
-  headers.set('content-type', 'video/mp2t');
+  const rawAudio = channel.slot.endsWith('-audio') &&
+    payload.length >= 2 &&
+    (payload[0] === 0xff || payload.subarray(0, 3).toString('latin1') === 'ID3');
+  headers.set('content-type', rawAudio ? 'audio/aac' : 'video/mp2t');
   headers.set('cache-control', 'no-store');
   headers.set('access-control-allow-origin', '*');
   headers.set('accept-ranges', 'bytes');

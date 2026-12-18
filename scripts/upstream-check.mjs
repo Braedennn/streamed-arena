@@ -216,6 +216,9 @@ try {
     releaseSlowSegment = resolve;
   });
   const stoppedManifest = 'https://stopped.test/index.m3u8';
+  const audioMasterManifest = 'https://master.test/index.m3u8';
+  const audioVideoManifest = 'https://video.test/index.m3u8';
+  const alternateAudioManifest = 'https://audio.test/index.m3u8';
   let noteStoppedSegment;
   const stoppedSegmentRequested = new Promise((resolve) => {
     noteStoppedSegment = resolve;
@@ -225,6 +228,15 @@ try {
     releaseStoppedSegment = resolve;
   });
   let stoppedSegmentSignal;
+  let replacementSegmentSignal;
+  let noteReplacementSegment;
+  const replacementSegmentRequested = new Promise((resolve) => {
+    noteReplacementSegment = resolve;
+  });
+  let releaseReplacementSegment;
+  const replacementSegmentAnswer = new Promise((resolve) => {
+    releaseReplacementSegment = resolve;
+  });
   const deniedWrites = [];
   let rescueCalls = 0;
   let activeRescues = 0;
@@ -257,6 +269,19 @@ try {
             body: livePlaylist('https://stopped.test/', 400),
           };
         }
+        if (url === audioMasterManifest) {
+          return {
+            status: 200,
+            headers: {},
+            body: `#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="english",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="${alternateAudioManifest}"\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1280x720,AUDIO="english"\n${audioVideoManifest}\n`,
+          };
+        }
+        if (url === audioVideoManifest) {
+          return { status: 200, headers: {}, body: livePlaylist('https://video.test/', 500, 3) };
+        }
+        if (url === alternateAudioManifest) {
+          return { status: 200, headers: {}, body: livePlaylist('https://audio.test/', 700, 3) };
+        }
         throw new Error(`unexpected playlist: ${url}`);
       },
       upstreamBuffer: async (url, options) => {
@@ -269,6 +294,11 @@ try {
           stoppedSegmentSignal = options?.signal;
           noteStoppedSegment();
           return stoppedSegmentAnswer;
+        }
+        if (url === 'https://replace.test/900.ts') {
+          replacementSegmentSignal = options?.signal;
+          noteReplacementSegment();
+          return replacementSegmentAnswer;
         }
         return {
           status: 200,
@@ -306,6 +336,7 @@ try {
     },
     '@/lib/server/media/watchers': { watcherCount: () => 1 },
     '@/lib/server/media/format': {
+      looksLikeAudio: () => true,
       looksLikeMedia: () => true,
       unwrapMedia: (body) => body,
     },
@@ -404,6 +435,35 @@ try {
   assert.equal(Math.min(...replacementSequences), 101, 'the first nonempty replacement continues after the played prefix');
   assert.equal(Math.max(...replacementSequences), 120, 'the replacement receives one contiguous application sequence range');
 
+  const audioParent = channels.ensureChannel({
+    streamKey: 'alternate-audio-check',
+    slot: 'match',
+    quality: '720p',
+    upstreams: [{ serverId: 'master', manifestUrl: audioMasterManifest, referers: [''], personal: false, fixed: true }],
+  });
+  await ingest.ingestOnce(audioParent);
+  const audioId = audioParent.audio?.channelId;
+  assert.ok(audioId, 'a master audio rendition creates a hidden local channel');
+  const audioChannel = channels.getChannel(audioId);
+  assert.ok(audioChannel, 'the hidden audio channel is registered');
+  await waitUntil(() => audioChannel.segments.size === 3, 'the alternate audio is prefetched alongside video');
+  assert.equal(audioChannel.upstreams.map((entry) => entry.serverId).join(','), 'audio', 'the hidden channel has no parent or provider door');
+  assert.equal(audioChannel.upstreams[0]?.manifestUrl, alternateAudioManifest);
+  assert.equal(audioChannel.upstreams[0]?.fixed, true);
+  const audioGeneration = audioChannel.generation;
+  await ingest.ingestOnce(audioParent);
+  assert.equal(audioParent.audio?.channelId, audioId, 'audio remains attached after the master becomes a cached media URI');
+  assert.equal(channels.currentUpstream(audioParent)?.audio?.uri, alternateAudioManifest, 'the active media upstream retains its audio association');
+  assert.equal(audioChannel.generation, audioGeneration, 'refreshing an unchanged rendition does not restart audio');
+  ingest.stopIngest(audioChannel.id);
+  const rescuesBeforeAudioRetry = rescueCalls;
+  audioChannel.rejected.add('audio');
+  await ingest.ingestOnce(audioChannel);
+  assert.equal(rescueCalls, rescuesBeforeAudioRetry, 'a rejected audio rendition retries itself instead of resolving the parent match');
+  assert.equal(audioChannel.upstreams.map((entry) => entry.serverId).join(','), 'audio', 'an audio retry cannot acquire a master playlist door');
+  assert.equal(channels.currentUpstream(audioChannel)?.serverId, 'audio');
+  await ingest.resetStream('alternate-audio-check');
+
   const liveChannel = channels.ensureChannel({
     streamKey: 'download-liveness-check',
     slot: 'match',
@@ -435,6 +495,37 @@ try {
     [...liveChannel.segments.keys()],
     beforeLateDownload,
     'a late segment download cannot write into a replacement generation',
+  );
+
+  slowPlaylist = livePlaylist('https://replace.test/', 900, 1);
+  const replacing = channels.ensureChannel({
+    streamKey: 'replacement-download-check',
+    slot: 'match',
+    quality: '1080p',
+    upstreams: [
+      { serverId: 'slow', manifestUrl: slowManifest, referers: [''], personal: false, fixed: true },
+      { serverId: 'new', manifestUrl: newManifest, referers: [''], personal: false, fixed: true },
+    ],
+  });
+  replacing.lastSegmentAt = Date.now() - 10_000;
+  await ingest.ingestOnce(replacing);
+  await replacementSegmentRequested;
+  assert.equal(replacing.failovers, 0, 'an active replacement download is not rotated away during the stall window');
+  replacing.rejected.add('slow');
+  replacing.upstreamIndex = 1;
+  channels.newGeneration(replacing);
+  await ingest.ingestOnce(replacing);
+  await waitUntil(
+    () => [...replacing.segments.values()].some((segment) => segment.sequence === 19),
+    'a failover aborts old downloads and fills the new feed without waiting for them',
+  );
+  assert.equal(replacementSegmentSignal?.aborted, true, 'a failover aborts the previous generation download');
+  releaseReplacementSegment({ status: 200, headers: {}, body: Buffer.alloc(188, 0x47) });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(
+    [...replacing.segments.keys()].some((name) => name.startsWith('900-')),
+    false,
+    'a late old-generation segment cannot enter after failover',
   );
 
   const stopped = channels.ensureChannel({

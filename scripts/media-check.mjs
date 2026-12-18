@@ -131,7 +131,7 @@ async function firstLiveServer() {
   );
 
   const response = chosen.manifest ?? (await fetch(`${BASE}${server.proxyUrl}`));
-  const playlist = chosen.playlist || (await response.text());
+  let playlist = chosen.playlist || (await response.text());
   check('the playlist arrives', response.ok, `status ${response.status}`);
   check(
     'the playlist is served with the media type',
@@ -143,6 +143,10 @@ async function firstLiveServer() {
     response.headers.get('access-control-allow-origin') === '*',
     `allow-origin ${response.headers.get('access-control-allow-origin') ?? 'ABSENT'}`,
   );
+  if (playlist.includes('#EXT-X-STREAM-INF')) {
+    const variant = segmentsOf(playlist)[0];
+    if (variant) playlist = await (await fetch(`${BASE}${variant}`)).text();
+  }
   const segments = segmentsOf(playlist);
   const feedChanges = segments.slice(1).filter((line, index) => {
     const before = segments[index]?.match(/name=-?\d+-(\d+)-/)?.[1] ?? '0';

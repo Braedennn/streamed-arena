@@ -97,7 +97,7 @@ Module._resolveFilename = function patched(request, ...rest) {
 
 const compiled = join(OUT, 'lib', 'server', 'streamfree.js');
 const { buildCandidates, renditionsForSlot, looksLikeMedia } = await import(pathToFileURL(compiled).href);
-const { unwrapMedia } = await import(pathToFileURL(join(OUT, 'lib', 'server', 'media', 'format.js')).href);
+const { looksLikeAudio, unwrapMedia } = await import(pathToFileURL(join(OUT, 'lib', 'server', 'media', 'format.js')).href);
 const { sourceUrls } = await import(pathToFileURL(join(OUT, 'lib', 'sources.js')).href);
 const { directMediaUrl } = await import(pathToFileURL(join(OUT, 'lib', 'server', 'provider.js')).href);
 const {
@@ -452,6 +452,10 @@ check('an image is not recognised as media', !looksLikeMedia(png));
 check('fMP4 is recognised as media', looksLikeMedia(fmp4));
 check('a too-short answer is not media', !looksLikeMedia(Buffer.from([0x47])));
 check('an empty answer is not media', !looksLikeMedia(Buffer.alloc(0)));
+const adts = Buffer.from([0xff, 0xf1, 0x50, 0x80, 0x01, 0x1f, 0xfc]);
+check('raw ADTS audio is recognised', looksLikeAudio(adts));
+check('ID3-prefixed ADTS audio is recognised', looksLikeAudio(Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 0]), adts])));
+check('an image is not recognised as audio', !looksLikeAudio(png));
 
 const pngTsHeader = Buffer.alloc(64);
 pngTsHeader.writeUInt32BE(0x89504e47, 0);

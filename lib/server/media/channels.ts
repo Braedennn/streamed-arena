@@ -10,7 +10,7 @@
 // the registry - which would mean a channel that one route ingests is
 // invisible to the route that serves it.
 
-import type { HeldSegment } from '@/lib/server/media/playlist';
+import type { HeldSegment, PlaylistAudio } from '@/lib/server/media/playlist';
 
 export type ChannelState = 'warming' | 'ready' | 'error';
 
@@ -20,6 +20,8 @@ export interface ChannelUpstream {
   readonly serverId: string;
   /** The upstream playlist, token included. */
   readonly manifestUrl: string;
+  /** Separate audio paired with this video by its master playlist. */
+  readonly audio?: PlaylistAudio;
   /** The referers to try, best first. */
   readonly referers: readonly string[];
   /** Additional sanitized headers required by this feed's playlists and media. */
@@ -106,6 +108,8 @@ export interface MediaChannel {
    * list is read once and not on every cycle.
    */
   mediaUri: string | null;
+  /** The locally cached alternate audio paired with this video, if any. */
+  audio: { channelId: string; rendition: PlaylistAudio } | null;
   state: ChannelState;
   mediaSequence: number;
   targetDuration: number;
@@ -363,6 +367,7 @@ export function ensureChannel(options: {
     feedLabel: '',
     upstreams: options.upstreams ? [...options.upstreams] : [],
     mediaUri: null,
+    audio: null,
     state: 'warming',
     mediaSequence: 0,
     targetDuration: 0,
@@ -826,6 +831,11 @@ export const STEADY_STATE_RESERVE_SEGMENTS = 32;
 /** How long a gap in the upstream is tolerated before the window restarts. */
 const GAP_RESET_MS = 12_000;
 
+/** The feed generation encoded in a held segment's cache name. */
+function heldGeneration(segment: HeldSegment): number {
+  return Number(/^-?\d+-(\d+)-/.exec(segment.name)?.[1] ?? 0);
+}
+
 /** The longest run of segments that sits next to itself in the stream. */
 function longestRun(held: readonly HeldSegment[]): HeldSegment[] {
   let best: HeldSegment[] = [];
@@ -947,9 +957,15 @@ export function publishableWindow(channel: MediaChannel): PublishedSegment[] {
   if (separated) {
     if (!channel.publishGapAt) channel.publishGapAt = Date.now();
     const replacement = held.filter((segment) => segment.sequence >= runStart);
+    const windowTail = window.at(-1);
+    const newerGeneration = Boolean(
+      windowTail &&
+      replacement[0] &&
+      heldGeneration(replacement[0]) !== heldGeneration(windowTail),
+    );
     if (
-      Date.now() - channel.publishGapAt > GAP_RESET_MS &&
-      replacement.length >= INITIAL_PUBLISHED_SEGMENTS
+      replacement.length >= INITIAL_PUBLISHED_SEGMENTS &&
+      (newerGeneration || Date.now() - channel.publishGapAt > GAP_RESET_MS)
     ) {
       window.length = 0;
       window.push(...replacement);

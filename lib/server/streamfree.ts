@@ -93,8 +93,8 @@ const BACKENDS = [
 const EXTERNAL_BACKEND = { id: 'host', label: 'Direct' } as const;
 
 const QUALITY_WEIGHT: Record<string, number> = {
-  '2160p': 40,
-  '1080p': 30,
+  '2160p': 30,
+  '1080p': 40,
   '720p': 20,
   '540p': 10,
 };

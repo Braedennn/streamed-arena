@@ -24,6 +24,7 @@
 
 import { upstreamBuffer, upstreamText } from '@/lib/server/upstream';
 import {
+  audioRendition,
   parsePlaylist,
   parseVariants,
   qualityOf,
@@ -31,6 +32,7 @@ import {
   withSegmentNames,
   withSequenceBase,
   type HeldSegment,
+  type PlaylistAudio,
   type PlaylistSegment,
 } from '@/lib/server/media/playlist';
 import { pruneChannel, pruneOldRuns, purgeChannel, writeSegment } from '@/lib/server/media/cache';
@@ -38,19 +40,22 @@ import {
   allChannels,
   channelsForStream,
   currentUpstream,
+  ensureChannel,
   forgetChannel,
   forgetSegments,
   hasPlayed,
   holdSegment,
   publishableWindow,
+  replaceUpstream,
   retainedSegmentNames,
+  sourceChannelId,
   STEADY_STATE_RESERVE_SEGMENTS,
   type ChannelUpstream,
   type MediaChannel,
 } from '@/lib/server/media/channels';
 import { refreshUpstream, rescueMatch, rotateUpstream } from '@/lib/server/media/upstream';
 import { watcherCount } from '@/lib/server/media/watchers';
-import { looksLikeMedia, unwrapMedia } from '@/lib/server/media/format';
+import { looksLikeAudio, looksLikeMedia, unwrapMedia } from '@/lib/server/media/format';
 import { advertisementReason } from '@/lib/server/media/ad';
 
 export interface IngestSettings {
@@ -91,7 +96,7 @@ export function ingestSettings(): IngestSettings {
   };
 }
 
-const MANIFEST_TIMEOUT_MS = 8_000;
+const MANIFEST_BUDGET_MS = 6_000;
 const SEGMENT_TIMEOUT_MS = 20_000;
 const ACCEPT = 'application/vnd.apple.mpegurl,application/x-mpegURL,*/*';
 
@@ -139,11 +144,12 @@ function parseStamp(raw: string | string[] | undefined): number | null {
 const DOOR_ATTEMPTS = 3;
 const DOOR_PAUSE_MS = 350;
 
-/** Reads the upstream playlist, trying every referer the host expects. */
+/** Share one deadline across retries, master and rendition requests. */
 async function readManifest(
   manifestUrl: string,
   referers: readonly string[],
-  upstream?: ChannelUpstream,
+  upstream: ChannelUpstream,
+  deadline: number,
 ): Promise<{ body: string; url: string } | null> {
   // A door that is still a page has no address to read: the page is what
   // hands the playlist out, and the app opens it first.
@@ -152,12 +158,20 @@ async function readManifest(
     const headers: Record<string, string> = { accept: ACCEPT, ...upstream?.requestHeaders };
     if (referer) headers.referer = referer;
     for (let attempt = 1; attempt <= DOOR_ATTEMPTS; attempt += 1) {
+      const timeoutMs = Math.min(3_000, deadline - Date.now());
+      if (timeoutMs <= 0) return null;
+      const controller = new AbortController();
+      // Some transports only enforce socket inactivity, not total elapsed time.
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        const response = await upstreamText(manifestUrl, {
-          headers,
-          timeoutMs: MANIFEST_TIMEOUT_MS,
-          guardExternal: upstream?.guardExternal,
-        });
+        const response = await Promise.race([
+          upstreamText(manifestUrl, {
+            headers, timeoutMs, retries: 0, signal: controller.signal,
+            guardExternal: upstream.guardExternal,
+          }),
+          new Promise<null>((resolve) => controller.signal.addEventListener('abort', () => resolve(null), { once: true })),
+        ]);
+        if (!response) return null;
         if (response.status >= 200 && response.status < 300) {
           // The address a playlist is read from is not always the address
           // that was asked for: the browser reads it from the door's own
@@ -174,8 +188,10 @@ async function readManifest(
         if (response.status !== 403 && response.status !== 405) return null;
       } catch {
         // A door that did not answer at all is asked again.
+      } finally {
+        clearTimeout(timer);
       }
-      if (attempt < DOOR_ATTEMPTS) await sleep(DOOR_PAUSE_MS * attempt);
+      if (attempt < DOOR_ATTEMPTS) await sleep(Math.min(DOOR_PAUSE_MS * attempt, Math.max(0, deadline - Date.now())));
     }
   }
   return null;
@@ -219,11 +235,12 @@ async function fetchSegment(
     // picture. Publishing that as a segment would put a still image where the
     // video should be, so it is dropped here - the feed simply has no media
     // yet, and the app keeps looking.
-    if (!looksLikeMedia(media)) {
+    const validMedia = channel.slot.endsWith('-audio') ? looksLikeAudio(media) : looksLikeMedia(media);
+    if (!validMedia) {
       debugSegment(
         channel,
         segment,
-        `the segment is not video (${media.subarray(0, 8).toString('hex')})`,
+        `the segment is not media (${media.subarray(0, 8).toString('hex')})`,
       );
       return null;
     }
@@ -340,6 +357,8 @@ interface SegmentDownload {
 
 interface DownloadState {
   readonly owner: MediaChannel;
+  /** A failover invalidates this state and its in-flight requests. */
+  readonly generation: number;
   readonly queue: SegmentDownload[];
   readonly pending: Set<string>;
   readonly controller: AbortController;
@@ -376,10 +395,11 @@ function invalidateDownloads(channelId: string): void {
 function downloadState(channel: MediaChannel): DownloadState {
   const states = downloadStates();
   let state = states.get(channel.id);
-  if (!state || state.owner !== channel || state.cancelled) {
+  if (!state || state.owner !== channel || state.cancelled || state.generation !== channel.generation) {
     if (state) cancelDownloadState(state);
     state = {
       owner: channel,
+      generation: channel.generation,
       queue: [],
       pending: new Set<string>(),
       controller: new AbortController(),
@@ -469,15 +489,67 @@ function queueDownloads(
   pumpDownloads(channel, state);
 }
 
+/** Stops an alternate rendition when the newly selected video does not use it. */
+function detachAudio(channel: MediaChannel): void {
+  const attached = channel.audio;
+  if (!attached) return;
+  channel.audio = null;
+  stopIngest(attached.channelId);
+  forgetChannel(attached.channelId);
+  void purgeChannel(attached.channelId).catch(() => undefined);
+}
+
+/** Keeps separate audio on the same local prefetch path as its video. */
+function syncAudio(
+  channel: MediaChannel,
+  upstream: ChannelUpstream,
+  rendition: PlaylistAudio | null,
+): void {
+  if (!rendition) {
+    detachAudio(channel);
+    return;
+  }
+  const slot = `${channel.slot}-audio`;
+  const channelId = sourceChannelId(channel.streamKey, slot);
+  const door: ChannelUpstream = {
+    serverId: 'audio',
+    manifestUrl: rendition.uri,
+    referers: upstream.referers,
+    requestHeaders: upstream.requestHeaders,
+    guardExternal: upstream.guardExternal,
+    personal: false,
+    fixed: true,
+    quality: '',
+    label: rendition.name,
+    providerLabel: upstream.providerLabel,
+  };
+  const audio = ensureChannel({
+    id: channelId,
+    streamKey: channel.streamKey,
+    slot,
+    quality: 'src',
+    sourceLabel: upstream.providerLabel ?? '',
+    upstreams: [door],
+  });
+  replaceUpstream(audio, 'audio', door);
+  // This internal channel has exactly one legitimate door. In particular it
+  // must never rescue itself into the parent's master playlist or another
+  // match source after a transient audio failure.
+  audio.upstreams.splice(0, audio.upstreams.length, door);
+  audio.upstreamIndex = 0;
+  // The parent refreshes the pair together. A failed audio attempt must not
+  // leave this internal, fixed door rejected after the next video poll.
+  audio.rejected.clear();
+  channel.audio = { channelId, rendition };
+  ensureIngest(audio);
+}
+
 /**
  * One cycle: read the upstream playlist, fetch what is new, publish what is
  * held.
  */
-export async function ingestOnce(
-  channel: MediaChannel,
-  downloads: DownloadState = downloadState(channel),
-): Promise<void> {
-  if (downloads.cancelled) return;
+export async function ingestOnce(channel: MediaChannel): Promise<void> {
+  const downloads = downloadState(channel);
   const settings = ingestSettings();
 
   // The door the channel is reading. The doors that are known to be dead are
@@ -485,7 +557,15 @@ export async function ingestOnce(
   // a door that stopped answering while another one is still there.
   const attemptedGeneration = channel.generation;
   let upstream = currentUpstream(channel);
-  if (!upstream) {
+  if (!upstream && channel.slot.endsWith('-audio')) {
+    // An alternate rendition has no unrelated door to fall back to. Retry its
+    // own address; rescuing it as though it were a match could otherwise turn
+    // the hidden audio channel into another copy of the parent's master feed.
+    channel.rejected.clear();
+    channel.upstreamIndex = 0;
+    upstream = currentUpstream(channel);
+  }
+  if (!upstream && !channel.slot.endsWith('-audio')) {
     // Every door the app knew is dead. The match is looked up again - the
     // providers are asked for their feeds, the pages are opened again - and
     // the addresses that are fresh now are given to the channel.
@@ -506,6 +586,11 @@ export async function ingestOnce(
       return;
     }
   }
+  if (!upstream) {
+    channel.state = 'warming';
+    channel.lastError = 'no audio feed to read';
+    return;
+  }
 
   // A stopped loop can finish its network answer after a replacement loop has
   // moved the channel on. That answer belongs to the old door, not to the
@@ -524,14 +609,15 @@ export async function ingestOnce(
 
   // The quality that was opened last time is read directly: the list of
   // qualities does not change from one cycle to the next.
+  const deadline = started + MANIFEST_BUDGET_MS;
   let manifest = channel.mediaUri
-    ? await readManifest(channel.mediaUri, upstream.referers, upstream)
+    ? await readManifest(channel.mediaUri, upstream.referers, upstream, deadline)
     : null;
   if (!readingCurrent(channel, serverId, generation, downloads)) return;
   if (!manifest) {
     channel.mediaUri = null;
     if (upstream.quality) channel.quality = upstream.quality;
-    manifest = await readManifest(upstream.manifestUrl, upstream.referers, upstream);
+    manifest = await readManifest(upstream.manifestUrl, upstream.referers, upstream, deadline);
   }
   if (!readingCurrent(channel, serverId, generation, downloads)) return;
 
@@ -586,14 +672,16 @@ export async function ingestOnce(
   let parsed = parsePlaylist(manifest.body, manifest.url);
 
   // A master playlist is a list of qualities, not a stream. Open the
-  // sharpest one that answers and remember it, so the list is read once and
+  // preferred one that answers and remember it, so the list is read once and
   // not on every cycle. If the top rendition is broken, the next one is a
   // fallback - not a reason to leave the match warming forever.
+  const master = parsed.isMaster ? manifest : null;
+  let separateAudio = master ? null : (upstream.audio ?? null);
   if (parsed.isMaster) {
     const variants = rankedVariants(parseVariants(manifest.body, manifest.url));
     let selected = false;
     for (const variant of variants.slice(0, 3)) {
-      const opened = await readManifest(variant.uri, upstream.referers, upstream);
+      const opened = await readManifest(variant.uri, upstream.referers, upstream, deadline);
       if (!readingCurrent(channel, serverId, generation, downloads)) return;
       if (!opened) continue;
       const openedParsed = parsePlaylist(opened.body, opened.url);
@@ -602,6 +690,7 @@ export async function ingestOnce(
       channel.mediaUri = variant.uri;
       const measuredQuality = qualityOf(variant.resolution, variant.bandwidth);
       if (measuredQuality !== 'auto') channel.quality = measuredQuality;
+      separateAudio = audioRendition(manifest.body, manifest.url, variant.audioGroup ?? '');
       manifest = opened;
       parsed = openedParsed;
       selected = true;
@@ -611,9 +700,19 @@ export async function ingestOnce(
       channel.mediaUri = null;
       channel.state = 'warming';
       channel.lastError = 'no quality of the feed answered';
+      if (channel.upstreams.length > 1) rotateUpstream(channel);
       return;
     }
   }
+  if (master) {
+    // Remember the association after the master itself has been left behind
+    // for its selected media playlist. The next poll reads only that media
+    // playlist, so without this it would detach the audio on its second pass.
+    const associated = { ...upstream, audio: separateAudio ?? undefined };
+    replaceUpstream(channel, serverId, associated);
+    upstream = associated;
+  }
+  syncAudio(channel, upstream, separateAudio);
 
   /*
    * The app's own numbering.
@@ -805,7 +904,14 @@ export async function ingestOnce(
    * the feed changes behind the playlist, not in it.
    */
   const since = channel.lastSegmentAt || channel.readingSince;
-  if (since > 0 && Date.now() - since > STALL_MS) {
+  // A rotation cancels in-flight downloads. Give a replacement long enough
+  // to finish a segment before calling that door stalled too; rotating a
+  // slow door repeatedly makes every generation fail to publish anything.
+  const downloading = downloads.active > 0 || downloads.pending.size > 0;
+  const stallMs = channel.upstreams.length > 1
+    ? Math.max(downloading ? SEGMENT_TIMEOUT_MS : 8_000, (parsed.targetDuration || 4) * 2_000)
+    : STALL_MS;
+  if (since > 0 && Date.now() - since > stallMs) {
     debugManifest(channel, 'the feed brought nothing new - moving to the next one');
     channel.lastError = 'the feed stopped';
     if (rotateUpstream(channel)) {
@@ -878,7 +984,6 @@ export function ensureIngest(channel: MediaChannel): void {
   if (!hasPlayed(channel)) channel.createdAt = Date.now();
   channel.ingesting = true;
   const running = loops();
-  const downloads = downloadState(channel);
 
   let stopped = false;
   const loop: Loop = {
@@ -919,7 +1024,7 @@ export function ensureIngest(channel: MediaChannel): void {
         break;
       }
       try {
-        await ingestOnce(channel, downloads);
+        await ingestOnce(channel);
       } catch (error) {
         if (!stopped && running.get(channel.id) === loop) {
           channel.lastError = errorMessage(error);

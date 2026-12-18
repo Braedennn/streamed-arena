@@ -88,6 +88,7 @@ export function useServerPool(streamKey: string | null, enabled = true): ServerP
     queryFn: async () => {
       const response = await fetch(`/api/servers?key=${encodeURIComponent(streamKey ?? '')}`, {
         cache: 'no-store',
+        signal: AbortSignal.timeout(15_000),
       });
       if (!response.ok) throw new Error(`Server resolution failed (${response.status})`);
       const payload = (await response.json()) as {
@@ -110,7 +111,7 @@ export function useServerPool(streamKey: string | null, enabled = true): ServerP
     // a server that dies gets dropped from the list. A match that has not
     // started yet is checked faster, because that is the moment the feed
     // appears and the page should pick it up without a reload.
-    staleTime: 15_000,
+    staleTime: 5_000,
     refetchInterval: (report) => {
       const state = report.state.data?.state;
       // A feed that is not up yet is checked every few seconds - the provider
@@ -118,10 +119,10 @@ export function useServerPool(streamKey: string | null, enabled = true): ServerP
       // moment it happens. A refused feed never changes, so it is not polled
       // again at all.
       if (state === 'refused') return false;
-      if (state === 'waiting') return 5_000;
-      return 30_000;
+      if (state === 'waiting') return 2_000;
+      return 15_000;
     },
-    retry: 1,
+    retry: false,
   });
 
   // Picking a service is a question the app's own server answers: it reads
@@ -169,7 +170,7 @@ export function useServerPool(streamKey: string | null, enabled = true): ServerP
       const slot = id.split('-')[0] ?? '';
       if (slot && !slotOrder.has(slot)) slotOrder.set(slot, index);
     });
-    const qualityRank: Record<string, number> = { '2160p': 3, '1080p': 2, '720p': 1, '540p': 0 };
+    const qualityRank: Record<string, number> = { '2160p': 2, '1080p': 3, '720p': 1, '540p': 0 };
     const tier = (server: ServerCandidate) =>
       // A server that is already serving is worth a little more than one
       // that still has to fetch its first segments - a warm server starts

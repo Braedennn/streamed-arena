@@ -1,3 +1,5 @@
+import type { PlaylistAudio } from '@/lib/server/media/playlist';
+
 // A feed the app could host, and where it was found.
 //
 // The app does not depend on one service any more. Every service it knows is
@@ -19,6 +21,8 @@ export interface SourceCandidate {
   readonly title: string;
   /** The playlist the app would pull. */
   readonly manifestUrl: string;
+  /** The alternate audio the master playlist pairs with this video. */
+  readonly audio?: PlaylistAudio;
   /**
    * What the feed is known by, when its address is not that.
    *
