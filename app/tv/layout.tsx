@@ -5,7 +5,6 @@ import { Suspense } from 'react';
 import { usePathname, useParams, useSearchParams } from 'next/navigation';
 import { TvSidebar } from '@/components/tv/TvSidebar';
 import { useSpatialNav } from '@/components/tv/SpatialNav';
-import { UpdatePopup } from '@/components/updater/UpdatePopup';
 
 const ACTIVE: { prefix: string; id: string }[] = [
   { prefix: '/tv/preferences', id: 'settings' },
@@ -18,22 +17,8 @@ const ACTIVE: { prefix: string; id: string }[] = [
   { prefix: '/tv', id: 'home' },
 ];
 
-function TvBackground() {
-  return (
-    <div className="pointer-events-none fixed inset-0 overflow-hidden" aria-hidden>
-      <div className="absolute -right-[12rem] -top-[24rem] h-[48rem] w-[48rem] rounded-full bg-[radial-gradient(circle,rgba(114,17,29,0.09)_0%,rgba(114,17,29,0)_70%)]" />
-      <div className="absolute bottom-[-28rem] left-[18rem] h-[46rem] w-[46rem] rounded-full bg-[radial-gradient(circle,rgba(36,50,74,0.055)_0%,rgba(36,50,74,0)_70%)]" />
-    </div>
-  );
-}
-
 export default function TvLayout({ children }: { children: React.ReactNode }) {
-  return (
-    <>
-      <TvLayoutInner>{children}</TvLayoutInner>
-      <UpdatePopup />
-    </>
-  );
+  return <TvLayoutInner>{children}</TvLayoutInner>;
 }
 
 function TvSidebarScoped({ active, pathSport }: { active: string; pathSport: string | null }) {
@@ -53,8 +38,7 @@ function TvLayoutInner({ children }: { children: React.ReactNode }) {
   const active = ACTIVE.find((entry) => pathname.startsWith(entry.prefix))?.id ?? 'home';
 
   return (
-    <div className="relative min-h-[100dvh] w-full overflow-x-hidden bg-[#08090c] text-white">
-      <TvBackground />
+    <div className="tv-shell relative min-h-[100dvh] w-full overflow-x-hidden bg-[#08090c] text-white">
       <Suspense fallback={<TvSidebar active={active} sport={pathSport} />}>
         <TvSidebarScoped active={active} pathSport={pathSport} />
       </Suspense>

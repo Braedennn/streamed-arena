@@ -64,17 +64,18 @@ export default function TvSearchPage() {
         description="Search by team, league, or sport with your keyboard or the TV’s native keyboard."
         clock={false}
         actions={
-          <button
-            type="button"
+          <div
+            role="button"
+            tabIndex={0}
             data-tv-focus=""
             data-tv-back=""
             data-tv-row="search-back"
             onClick={tvGoBack}
-            className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.035] px-4 py-3 text-xs font-semibold text-white/55 transition hover:border-white/20 hover:text-white focus-visible:border-white/60 focus-visible:text-white data-[tv-lit=true]:border-white/60 data-[tv-lit=true]:text-white"
+            className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.035] px-4 py-3 text-xs font-semibold text-white/55 hover:border-white/20 hover:text-white focus-visible:border-white/60 focus-visible:text-white data-[tv-lit=true]:border-white/60 data-[tv-lit=true]:text-white"
           >
             <ArrowLeft className="h-4 w-4" aria-hidden />
             Back
-          </button>
+          </div>
         }
       />
 

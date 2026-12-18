@@ -45,12 +45,32 @@
   }
 
   a[data-tv-focus]:is(:focus-visible, [data-tv-lit='true']),
-  button[data-tv-focus]:is(:focus-visible, [data-tv-lit='true']) {
-    transform: translateY(-2px) scale(1.018);
+  button[data-tv-focus]:is(:focus-visible, [data-tv-lit='true']),
+  [role='button'][data-tv-focus]:is(:focus-visible, [data-tv-lit='true']) {
+    transform: translateY(-2px);
   }
 
   [data-tv-nav] a[data-tv-focus]:is(:focus-visible, [data-tv-lit='true']) {
     transform: translateX(4px);
+  }
+
+  .tv-lazy-rail {
+    contain: layout style;
+  }
+
+  .tv-lazy-item {
+    contain: layout style;
+  }
+
+  [data-tv-focus][role='button']:not(.tv-card):is(:focus-visible, [data-tv-lit='true']) {
+    outline: 2px solid rgba(255, 255, 255, 0.72);
+    outline-offset: 3px;
+  }
+
+  [data-tv-focus].tv-card:is(:focus-visible, [data-tv-lit='true']) .tv-card-frame {
+    border-color: transparent;
+    outline: 2px solid rgba(255, 255, 255, 0.82);
+    outline-offset: 0;
   }
 
   @media (prefers-reduced-motion: reduce) {

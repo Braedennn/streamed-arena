@@ -47,14 +47,15 @@ export default function TvSports() {
       ) : (
         <div className="grid grid-cols-3 gap-5">
           {sports.map((sport, index) => (
-            <button
+            <div
               key={sport.id}
-              type="button"
+              role="button"
+              tabIndex={0}
               data-tv-focus=""
               data-tv-entry={index === 0 ? '' : undefined}
               data-tv-row={`sports-${Math.floor(index / 3)}`}
               onClick={() => router.push(`/tv/sports/${sport.id}`)}
-              className="group relative min-h-40 overflow-hidden rounded-[22px] border border-white/[0.08] bg-[#121419] p-5 text-left shadow-[0_12px_35px_rgba(0,0,0,0.12)] transition-all duration-200 hover:border-white/20 hover:bg-[#16181e] focus-visible:border-white/70 focus-visible:shadow-[0_0_0_2px_rgba(255,255,255,0.28),0_18px_50px_rgba(0,0,0,0.35)] data-[tv-lit=true]:border-white/70 data-[tv-lit=true]:shadow-[0_0_0_2px_rgba(255,255,255,0.28),0_18px_50px_rgba(0,0,0,0.35)]"
+              className="group relative min-h-40 overflow-hidden rounded-[22px] border border-white/[0.08] bg-[#121419] p-5 text-left hover:border-white/20 hover:bg-[#16181e] focus-visible:border-white/70 data-[tv-lit=true]:border-white/70"
             >
               <div className="absolute -bottom-16 -right-12 h-40 w-40 rounded-full bg-white/[0.018] ring-1 ring-white/[0.035]" aria-hidden />
               <div className="relative flex items-start justify-between">
@@ -73,9 +74,9 @@ export default function TvSports() {
                   <h2 className="font-display text-lg font-semibold capitalize tracking-[-0.025em] text-white/90">{sport.label}</h2>
                   <p className="mt-1.5 text-xs text-white/35">{sport.count} {sport.count === 1 ? 'match' : 'matches'}</p>
                 </div>
-                <ArrowUpRight className="h-5 w-5 text-white/20 transition-all group-hover:text-white/60 group-focus-visible:translate-x-0.5 group-focus-visible:text-white group-data-[tv-lit=true]:translate-x-0.5 group-data-[tv-lit=true]:text-white" aria-hidden />
+                <ArrowUpRight className="h-5 w-5 text-white/20 group-data-[tv-lit=true]:text-white" aria-hidden />
               </div>
-            </button>
+            </div>
           ))}
         </div>
       )}

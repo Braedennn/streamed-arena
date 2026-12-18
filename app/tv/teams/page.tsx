@@ -62,28 +62,30 @@ export default function TvTeams() {
         actions={
           <div className="flex gap-3" data-tv-row="teams-actions">
             {preferences && preferences.teams.length > 0 ? (
-              <button
-                type="button"
+              <div
+                role="button"
+                tabIndex={0}
                 data-tv-focus=""
-                disabled={saving}
+                aria-disabled={saving ? 'true' : undefined}
                 onClick={() => void updateTeams([])}
-                className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.035] px-4 py-3 text-xs font-semibold text-white/55 transition hover:border-white/20 hover:text-white focus-visible:border-white/60 focus-visible:text-white data-[tv-lit=true]:border-white/60 data-[tv-lit=true]:text-white"
+                className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.035] px-4 py-3 text-xs font-semibold text-white/55 hover:border-white/20 hover:text-white focus-visible:border-white/60 focus-visible:text-white data-[tv-lit=true]:border-white/60 data-[tv-lit=true]:text-white"
               >
                 <Trash2 className="h-4 w-4" aria-hidden />
                 {saving ? 'Saving…' : 'Clear'}
-              </button>
+              </div>
             ) : null}
-            <button
-              type="button"
+            <div
+              role="button"
+              tabIndex={0}
               data-tv-focus=""
               data-tv-entry={preferences?.teams.length === 0 ? '' : undefined}
-              disabled={saving}
-              onClick={() => router.push('/tv/teams/add')}
-              className="inline-flex items-center gap-2 rounded-xl bg-white px-4 py-3 text-xs font-bold text-[#111216] transition hover:bg-white/90 focus-visible:shadow-[0_0_0_2px_rgba(255,255,255,0.45)] data-[tv-lit=true]:shadow-[0_0_0_2px_rgba(255,255,255,0.45)]"
+              aria-disabled={saving ? 'true' : undefined}
+              onClick={() => { if (!saving) router.push('/tv/teams/add'); }}
+              className="inline-flex items-center gap-2 rounded-xl bg-white px-4 py-3 text-xs font-bold text-[#111216] hover:bg-white/90"
             >
               <Plus className="h-4 w-4" aria-hidden />
               Add teams
-            </button>
+            </div>
           </div>
         }
       />
@@ -97,18 +99,19 @@ export default function TvTeams() {
           </div>
           <div className="flex flex-wrap gap-2.5" data-tv-row="followed-teams">
             {preferences.teams.map((team) => (
-              <button
+              <div
                 key={team}
-                type="button"
+                role="button"
+                tabIndex={0}
                 data-tv-focus=""
-                disabled={saving}
+                aria-disabled={saving ? 'true' : undefined}
                 aria-label={`Unfollow ${team}`}
                 onClick={() => void updateTeams(preferences.teams.filter((entry) => entry !== team))}
-                className="inline-flex items-center gap-2.5 rounded-xl border border-white/[0.09] bg-white/[0.045] px-4 py-3 text-sm font-medium text-white/75 transition hover:border-white/20 hover:text-white focus-visible:border-white/70 focus-visible:shadow-[0_0_0_2px_rgba(255,255,255,0.28)] data-[tv-lit=true]:border-white/70 data-[tv-lit=true]:text-white data-[tv-lit=true]:shadow-[0_0_0_2px_rgba(255,255,255,0.28)]"
+                className="inline-flex items-center gap-2.5 rounded-xl border border-white/[0.09] bg-white/[0.045] px-4 py-3 text-sm font-medium text-white/75 hover:border-white/20 hover:text-white focus-visible:border-white/70 data-[tv-lit=true]:border-white/70 data-[tv-lit=true]:text-white"
               >
                 {team}
                 <X className="h-3.5 w-3.5 text-white/40" aria-hidden />
-              </button>
+              </div>
             ))}
           </div>
         </section>

@@ -116,7 +116,7 @@ export default function TvHome() {
 
       {live.length > 0 ? (
         <TvRail title="Live now" meta={`${live.length} on air`}>
-          {live.map((game, index) => (
+          {live.slice(0, 30).map((game, index) => (
             <TvRailItem key={game.streamKey}>
               <TvGameCard game={game} row="live" onOpen={open} entry={!hero && index === 0} />
             </TvRailItem>

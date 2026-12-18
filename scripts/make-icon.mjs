@@ -170,11 +170,11 @@ async function makeIco(svg) {
 }
 
 const roundedIcon = iconSvg();
-writeFileSync(join(root, 'app', 'icon.svg'), roundedIcon);
 mkdirSync(join(root, 'assets', 'branding'), { recursive: true });
+writeFileSync(join(root, 'assets', 'branding', 'streamed-arena-icon.svg'), roundedIcon);
 await writePng(join(root, 'assets', 'branding', 'streamed-arena-tv-icon.png'), 1024, roundedIcon);
 await writePng(join(root, 'ios', 'App', 'App', 'Assets.xcassets', 'AppIcon.appiconset', 'AppIcon-512@2x.png'), 1024, iconSvg({ shape: 'full' }), true);
-await writePng(join(root, 'app', 'apple-icon.png'), 180, iconSvg({ shape: 'full' }), true);
+await writePng(join(root, 'assets', 'branding', 'streamed-arena-touch-icon.png'), 180, iconSvg({ shape: 'full' }), true);
 
 const densities = [
   ['mdpi', 48, 108],
@@ -242,7 +242,7 @@ writeFileSync(join(root, 'assets', 'branding', 'streamed-arena-tv-preview.png'),
   .toBuffer());
 
 console.log('Streamed Arena TV branding exported:');
-console.log('  Vector master: app/icon.svg');
+console.log('  Vector master: assets/branding/streamed-arena-icon.svg');
 console.log('  PNG master:    assets/branding/streamed-arena-tv-icon.png');
 console.log('  Preview:       assets/branding/streamed-arena-tv-preview.png');
 console.log('  Android:       adaptive, round and legacy icons at all densities');

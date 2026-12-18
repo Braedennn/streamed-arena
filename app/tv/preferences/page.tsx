@@ -84,18 +84,23 @@ function TvPreferencesInner() {
         description="Pick the sports you want on Home, Live, and Schedule. Leave all unselected to show everything."
         clock={false}
         actions={
-          <button
-            type="button"
+          <div
+            role="button"
+            tabIndex={0}
             data-tv-focus=""
             data-tv-row="preferences-exit"
             data-tv-back=""
             data-tv-entry=""
-            disabled={saving || !loaded}
-            onClick={() => gate ? void finish([], '/tv') : router.push('/tv')}
-            className="rounded-xl border border-white/10 bg-white/[0.035] px-4 py-3 text-xs font-semibold text-white/55 transition hover:border-white/20 hover:text-white focus-visible:border-white/60 focus-visible:text-white data-[tv-lit=true]:border-white/60 data-[tv-lit=true]:text-white"
+            aria-disabled={saving || !loaded ? 'true' : undefined}
+            onClick={() => {
+              if (saving || !loaded) return;
+              if (gate) void finish([], '/tv');
+              else router.push('/tv');
+            }}
+            className="rounded-xl border border-white/10 bg-white/[0.035] px-4 py-3 text-xs font-semibold text-white/55 hover:border-white/20 hover:text-white focus-visible:border-white/60 focus-visible:text-white data-[tv-lit=true]:border-white/60 data-[tv-lit=true]:text-white"
           >
             {gate ? 'Skip setup' : 'Cancel'}
-          </button>
+          </div>
         }
       />
 
@@ -112,44 +117,46 @@ function TvPreferencesInner() {
           {Array.from({ length: 12 }, (_, index) => <div key={index} className="skeleton h-14 rounded-xl bg-white/[0.04]" />)}
         </div>
       ) : (
-        <div className="grid grid-cols-2 gap-3 xl:grid-cols-3 2xl:grid-cols-4">
+        <div className="grid grid-cols-2 gap-3 xl:grid-cols-3 2xl:grid-cols-4" data-tv-grid="">
           {availableSports.map((value) => {
             const on = sports.includes(value);
             return (
-              <button
+              <div
                 key={value}
-                type="button"
+                role="button"
+                tabIndex={0}
                 data-tv-focus=""
                 data-tv-row="sports-options"
                 aria-pressed={on}
                 onClick={() => setSports((current) => on ? current.filter((entry) => entry !== value) : [...current, value])}
-                className={`group flex min-h-14 items-center justify-between gap-3 rounded-xl border px-4 py-3.5 text-left text-sm transition-all duration-150 ${
+                className={`group flex min-h-14 items-center justify-between gap-3 rounded-xl border px-4 py-3.5 text-left text-sm ${
                   on
                     ? 'border-[#e52d3c]/45 bg-[#e52d3c]/[0.11] text-white'
                     : 'border-white/[0.075] bg-[#121419] text-white/55 hover:border-white/15 hover:text-white/85'
-                } focus-visible:border-white/70 focus-visible:shadow-[0_0_0_2px_rgba(255,255,255,0.28)] data-[tv-lit=true]:border-white/70 data-[tv-lit=true]:shadow-[0_0_0_2px_rgba(255,255,255,0.28)]`}
+                } focus-visible:border-white/70 data-[tv-lit=true]:border-white/70`}
               >
                 <span className="truncate font-medium capitalize">{value.replace(/-/g, ' ')}</span>
                 <span className={`grid h-6 w-6 shrink-0 place-items-center rounded-full border ${on ? 'border-[#e52d3c] bg-[#e52d3c] text-white' : 'border-white/10 text-transparent group-hover:border-white/20'}`}>
                   <Check className="h-3.5 w-3.5" aria-hidden />
                 </span>
-              </button>
+              </div>
             );
           })}
         </div>
       )}
 
       <div className="mt-8 flex items-center gap-3 border-t border-white/[0.065] pt-6" data-tv-row="preferences-actions">
-        <button
-          type="button"
+        <div
+          role="button"
+          tabIndex={0}
           data-tv-focus=""
-          disabled={saving || !loaded}
-          onClick={() => void finish(sports)}
-          className="inline-flex items-center gap-2 rounded-xl bg-white px-5 py-3.5 text-sm font-bold text-[#111216] transition hover:bg-white/90 focus-visible:shadow-[0_0_0_2px_rgba(255,255,255,0.45)] data-[tv-lit=true]:shadow-[0_0_0_2px_rgba(255,255,255,0.45)]"
+          aria-disabled={saving || !loaded ? 'true' : undefined}
+          onClick={() => { if (!saving && loaded) void finish(sports); }}
+          className="inline-flex items-center gap-2 rounded-xl bg-white px-5 py-3.5 text-sm font-bold text-[#111216] hover:bg-white/90"
         >
           {gate ? <ArrowRight className="h-4 w-4" aria-hidden /> : <Check className="h-4 w-4" aria-hidden />}
           {saving ? 'Saving…' : gate ? 'Continue to My Teams' : 'Save settings'}
-        </button>
+        </div>
         {gate ? <p className="text-xs text-white/35">You can add or skip teams on the next screen.</p> : null}
       </div>
     </div>

@@ -24,6 +24,15 @@ interface BoardRow {
   readonly team2: { readonly name?: string; readonly logo?: string | null } | null;
 }
 
+/** Cards draw badges around 56px; asking ESPN for the 500px master wastes memory and decode time. */
+function compactBadge(url: string | null | undefined): string | null {
+  const trimmed = url?.trim();
+  if (!trimmed) return null;
+  const master = /^https?:\/\/a\.espncdn\.com(\/i\/teamlogos\/[^/]+\/500\/[^?#]+)(?:[?#].*)?$/i.exec(trimmed);
+  if (!master?.[1]) return trimmed;
+  return `https://a.espncdn.com/combiner/i?img=${encodeURIComponent(master[1])}&w=80&h=80`;
+}
+
 function toGame(row: BoardRow): TvGame {
   const home = row.team1?.name?.trim() ?? '';
   const away = row.team2?.name?.trim() ?? '';
@@ -35,8 +44,8 @@ function toGame(row: BoardRow): TvGame {
     category: row.category,
     kickoff: Number(row.match_timestamp) || 0,
     live: (row.live_sources ?? []).length > 0,
-    homeBadge: row.team1?.logo ?? null,
-    awayBadge: row.team2?.logo ?? null,
+    homeBadge: compactBadge(row.team1?.logo),
+    awayBadge: compactBadge(row.team2?.logo),
     homeName: home,
     awayName: away,
   };
@@ -65,8 +74,8 @@ export function useTvBoard(): {
     retry: false,
     // A cold upstream answers 503 while its shared build finishes. Poll that
     // recovery promptly instead of leaving an empty TV for another 30 seconds.
-    refetchInterval: (board) => (board.state.error ? 5_000 : 30_000),
-    staleTime: 15_000,
+    refetchInterval: (board) => (board.state.error ? 8_000 : 60_000),
+    staleTime: 45_000,
   });
 
   return {

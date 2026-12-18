@@ -30,10 +30,10 @@ export function TvSidebar({ active, sport }: { active: string; sport?: string | 
     <nav
       aria-label="TV navigation"
       data-tv-nav=""
-      className="fixed inset-y-0 left-0 z-30 flex w-60 flex-col border-r border-white/[0.065] bg-[#0b0c10]/95 px-4 py-6 shadow-[20px_0_70px_rgba(0,0,0,0.16)]"
+      className="fixed inset-y-0 left-0 z-30 flex w-60 flex-col border-r border-white/[0.065] bg-[#0b0c10] px-4 py-6"
     >
       <div className="mb-9 flex items-center gap-3 px-2">
-        <span className="relative grid h-10 w-10 shrink-0 place-items-center overflow-hidden rounded-xl bg-[#e52635] text-white shadow-[0_8px_28px_rgba(229,38,53,0.24)]">
+        <span className="relative grid h-10 w-10 shrink-0 place-items-center overflow-hidden rounded-xl bg-[#e52635] text-white">
           <span className="absolute -right-3 -top-3 h-8 w-8 rounded-full bg-white/15" aria-hidden />
           <span className="relative font-display text-lg font-black italic tracking-[-0.08em]">S</span>
         </span>
@@ -57,7 +57,7 @@ export function TvSidebar({ active, sport }: { active: string; sport?: string | 
               data-tv-focus=""
               data-tv-row={`nav-${item.id}`}
               aria-current={on ? 'page' : undefined}
-              className={`group relative flex h-12 items-center gap-3.5 rounded-xl border px-3.5 text-left transition-all duration-200 ${
+              className={`group relative flex h-12 items-center gap-3.5 rounded-xl border px-3.5 text-left ${
                 on
                   ? 'border-white/[0.07] bg-white/[0.075] text-white'
                   : 'border-transparent text-white/45 hover:bg-white/[0.035] hover:text-white/80'
@@ -65,7 +65,7 @@ export function TvSidebar({ active, sport }: { active: string; sport?: string | 
             >
               {on ? <span className="absolute -left-4 h-5 w-[3px] rounded-r-full bg-[#ed3443]" aria-hidden /> : null}
               <Icon
-                className={`h-[19px] w-[19px] shrink-0 transition-colors ${
+                className={`h-[19px] w-[19px] shrink-0 ${
                   on ? 'text-[#f05462]' : 'text-white/40 group-hover:text-white/70 group-focus-visible:text-white group-data-[tv-lit=true]:text-white'
                 }`}
               />

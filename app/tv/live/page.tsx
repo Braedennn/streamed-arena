@@ -73,7 +73,7 @@ function TvLiveInner() {
           : 'Live matches will appear here as coverage begins.'}
         actions={live.length > 0 ? (
           <span className="inline-flex items-center gap-2 rounded-lg border border-[#e62b3b]/20 bg-[#e62b3b]/10 px-3 py-2 text-xs font-semibold text-[#f4747f]">
-            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#ed4352]" aria-hidden />
+            <span className="h-1.5 w-1.5 rounded-full bg-[#ed4352]" aria-hidden />
             {live.length} live
           </span>
         ) : null}

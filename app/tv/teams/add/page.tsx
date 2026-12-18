@@ -129,17 +129,18 @@ export default function TvAddTeamsPage() {
         description="Search for any team by name, even when it has no game today. Your selections save immediately."
         clock={false}
         actions={
-          <button
-            type="button"
+          <div
+            role="button"
+            tabIndex={0}
             data-tv-focus=""
             data-tv-back=""
             data-tv-row="add-teams-back"
             onClick={tvGoBack}
-            className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.035] px-4 py-3 text-xs font-semibold text-white/55 transition hover:border-white/20 hover:text-white focus-visible:border-white/60 focus-visible:text-white data-[tv-lit=true]:border-white/60 data-[tv-lit=true]:text-white"
+            className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.035] px-4 py-3 text-xs font-semibold text-white/55 hover:border-white/20 hover:text-white focus-visible:border-white/60 focus-visible:text-white data-[tv-lit=true]:border-white/60 data-[tv-lit=true]:text-white"
           >
             <ArrowLeft className="h-4 w-4" aria-hidden />
             Back to My Teams
-          </button>
+          </div>
         }
       />
 
@@ -177,15 +178,16 @@ export default function TvAddTeamsPage() {
           <div className="flex min-h-44 max-w-4xl flex-col items-center justify-center rounded-[22px] border border-white/[0.09] bg-white/[0.018] px-8 py-10 text-center">
             <h2 className="font-display text-xl font-semibold text-white">The team directory could not be reached</h2>
             <p className="mt-2 text-sm text-white/45">Check the connection and try this search again.</p>
-            <button
-              type="button"
+            <div
+              role="button"
+              tabIndex={0}
               data-tv-focus=""
               data-tv-row="team-search-retry"
               onClick={() => setSearchAttempt((value) => value + 1)}
-              className="mt-6 rounded-xl bg-white px-5 py-3 text-sm font-bold text-[#111216] focus-visible:shadow-[0_0_0_2px_rgba(255,255,255,0.45)] data-[tv-lit=true]:shadow-[0_0_0_2px_rgba(255,255,255,0.45)]"
+              className="mt-6 rounded-xl bg-white px-5 py-3 text-sm font-bold text-[#111216]"
             >
               Try again
-            </button>
+            </div>
           </div>
         </section>
       ) : query.trim().length < 2 ? (
@@ -205,20 +207,21 @@ export default function TvAddTeamsPage() {
             {found.map((team) => {
               const followed = preferences?.teams.includes(team.name) ?? false;
               return (
-                <button
+                <div
                   key={team.name}
-                  type="button"
+                  role="button"
+                  tabIndex={0}
                   data-tv-focus=""
                   data-tv-team-result=""
                   data-tv-row={`team-result-${team.name}`}
                   aria-pressed={followed}
                   aria-label={`${followed ? 'Unfollow' : 'Follow'} ${team.name}`}
                   onClick={() => void toggle(team.name)}
-                  className={`flex min-h-16 w-full items-center justify-between gap-4 rounded-xl border px-5 py-4 text-left transition-all duration-150 ${
+                  className={`flex min-h-16 w-full items-center justify-between gap-4 rounded-xl border px-5 py-4 text-left ${
                     followed
                       ? 'border-white/30 bg-white/[0.1] text-white'
                       : 'border-white/[0.075] bg-[#121419] text-white/70 hover:border-white/20 hover:text-white'
-                  } focus-visible:border-white/70 focus-visible:shadow-[0_0_0_2px_rgba(255,255,255,0.28)] data-[tv-lit=true]:border-white/70 data-[tv-lit=true]:shadow-[0_0_0_2px_rgba(255,255,255,0.28)]`}
+                  } focus-visible:border-white/70 data-[tv-lit=true]:border-white/70`}
                 >
                   <span className="min-w-0">
                     <span className="block truncate text-sm font-semibold">{team.name}</span>
@@ -229,7 +232,7 @@ export default function TvAddTeamsPage() {
                   <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-full ${followed ? 'bg-white text-[#111216]' : 'bg-white/[0.06] text-white/60'}`}>
                     {followed ? <Check className="h-4 w-4" aria-hidden /> : <Plus className="h-4 w-4" aria-hidden />}
                   </span>
-                </button>
+                </div>
               );
             })}
           </div>

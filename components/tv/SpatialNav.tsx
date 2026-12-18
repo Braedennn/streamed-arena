@@ -39,12 +39,8 @@ interface Spot {
 }
 
 function spot(element: HTMLElement): Spot | null {
-  if (element.hasAttribute('disabled')) return null;
-  let node: HTMLElement | null = element;
-  while (node) {
-    if (node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('inert')) return null;
-    node = node.parentElement;
-  }
+  if (element.hasAttribute('disabled') || element.getAttribute('aria-disabled') === 'true') return null;
+  if (element.closest('[aria-hidden="true"], [inert]')) return null;
   // Read geometry once. Repeating getClientRects(), getBoundingClientRect()
   // and getComputedStyle() for every card forced a full style/layout pass on
   // each remote press, which is especially expensive on television WebViews.
@@ -52,9 +48,20 @@ function spot(element: HTMLElement): Spot | null {
   if (box.width < 4 || box.height < 4) return null;
   return {
     element,
-    row: element.closest('[data-tv-row]')?.getAttribute('data-tv-row') ?? `${Math.round(box.top)}`,
+    row: element.getAttribute('data-tv-row') ?? `${Math.round(box.top)}`,
     box,
   };
+}
+
+function cssEscape(value: string): string {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(value);
+  return value.replace(/["\\]/g, '\\$&');
+}
+
+/** Queries only the requested row instead of filtering every focusable on the page. */
+function rowElements(row: string): HTMLElement[] {
+  if (!row) return [];
+  return [...document.querySelectorAll<HTMLElement>(`[data-tv-focus][data-tv-row="${cssEscape(row)}"]`)];
 }
 
 function spots(elements: Iterable<HTMLElement> = document.querySelectorAll<HTMLElement>('[data-tv-focus]')): Spot[] {
@@ -66,12 +73,110 @@ function spots(elements: Iterable<HTMLElement> = document.querySelectorAll<HTMLE
   return found;
 }
 
-/** Measures one rail instead of forcing layout for every row on the page. */
-function spotsInRow(row: string): Spot[] {
-  const elements = [...document.querySelectorAll<HTMLElement>('[data-tv-focus]')].filter(
-    (element) => element.closest('[data-tv-row]')?.getAttribute('data-tv-row') === row,
-  );
-  return spots(elements);
+function firstSpot(selectors: readonly string[]): Spot | null {
+  for (const selector of selectors) {
+    const element = document.querySelector<HTMLElement>(selector);
+    if (!element) continue;
+    const candidate = spot(element);
+    if (candidate) return candidate;
+  }
+  return null;
+}
+
+function initialTarget(): Spot | null {
+  return firstSpot([
+    '[data-tv-main] [data-tv-entry]',
+    '[data-tv-nav] [aria-current="page"]',
+    '[data-tv-main] [data-tv-focus]',
+    '[data-tv-nav] [data-tv-focus]',
+    '[data-tv-focus]',
+  ]);
+}
+
+function horizontalTarget(active: HTMLElement, current: Spot, direction: 'left' | 'right'): Spot | null {
+  const elements = rowElements(current.row);
+  const at = elements.indexOf(active);
+  if (at < 0) return null;
+  const step = direction === 'left' ? -1 : 1;
+  const grid = Boolean(active.closest('[data-tv-grid]'));
+  for (let index = at + step; index >= 0 && index < elements.length; index += step) {
+    const element = elements[index];
+    if (!element) continue;
+    const candidate = spot(element);
+    if (!candidate) continue;
+    if (Math.abs(candidate.box.top - current.box.top) < 24) return candidate;
+    if (grid) break;
+  }
+  return null;
+}
+
+function verticalTarget(current: Spot, direction: 'up' | 'down'): Spot | null {
+  const active = current.element;
+  if (active.closest('[data-tv-nav]')) {
+    const links = [...document.querySelectorAll<HTMLElement>('[data-tv-nav] [data-tv-focus]')];
+    const at = links.indexOf(active);
+    if (at < 0) return null;
+    const step = direction === 'down' ? 1 : -1;
+    for (let index = at + step; index >= 0 && index < links.length; index += step) {
+      const element = links[index];
+      if (!element) continue;
+      const candidate = spot(element);
+      if (candidate) return candidate;
+    }
+    return null;
+  }
+
+  const main = active.closest('[data-tv-main]');
+  if (!main) return null;
+  const sideOf = (candidate: Spot): number => direction === 'down'
+    ? candidate.box.top - current.box.bottom
+    : current.box.top - candidate.box.bottom;
+
+  // Multi-line grids (settings options) share one row id; walk their visual rows.
+  if (active.closest('[data-tv-grid]')) {
+    const candidates = spots(rowElements(current.row)).filter(
+      (candidate) => candidate.element !== active && sideOf(candidate) > -COLUMN_TOLERANCE,
+    );
+    if (candidates.length === 0) return null;
+    const nearestSide = Math.min(...candidates.map(sideOf));
+    const band = candidates.filter((candidate) => Math.abs(sideOf(candidate) - nearestSide) < 24);
+    const center = (current.box.left + current.box.right) / 2;
+    const distance = (candidate: Spot) => Math.abs((candidate.box.left + candidate.box.right) / 2 - center);
+    return band.sort((a, b) => distance(a) - distance(b) || a.box.left - b.box.left)[0] ?? null;
+  }
+
+  // Rails each have a unique row id. Measure one representative per row to
+  // find the nearest row, then only measure that row's cards.
+  const rowNames: string[] = [];
+  const seen = new Set<string>();
+  for (const element of main.querySelectorAll<HTMLElement>('[data-tv-focus]')) {
+    const row = element.getAttribute('data-tv-row');
+    if (!row || seen.has(row)) continue;
+    seen.add(row);
+    rowNames.push(row);
+  }
+  let bestRow = '';
+  let bestSide = Number.POSITIVE_INFINITY;
+  for (const row of rowNames) {
+    if (row === current.row) continue;
+    const representative = rowElements(row)[0];
+    if (!representative) continue;
+    const candidate = spot(representative);
+    if (!candidate) continue;
+    const side = sideOf(candidate);
+    if (side <= -COLUMN_TOLERANCE || side >= bestSide) continue;
+    bestSide = side;
+    bestRow = row;
+  }
+  if (!bestRow) return null;
+  const candidates = spots(rowElements(bestRow));
+  if (candidates.length === 0) return null;
+  if (current.row === 'hero') {
+    return candidates.sort((a, b) => a.box.left - b.box.left)[0] ?? null;
+  }
+  const center = (current.box.left + current.box.right) / 2;
+  const distance = (candidate: Spot) => Math.abs((candidate.box.left + candidate.box.right) / 2 - center);
+  return candidates.sort((a, b) => distance(a) - distance(b) || a.box.left - b.box.left)[0] ?? null;
 }
 
 function markLit(element: HTMLElement): void {
@@ -104,70 +209,7 @@ function focusSpot(spot: Spot | null): void {
   if (delta !== 0) window.scrollBy({ top: delta, behavior: 'instant' });
 }
 
-function initialSpot(found: readonly Spot[]): Spot | null {
-  return (
-    found.find((spot) => spot.element.hasAttribute('data-tv-entry')) ??
-    found.find(
-      (spot) => spot.element.closest('[data-tv-nav]') && spot.element.getAttribute('aria-current') === 'page',
-    ) ??
-    found[0] ??
-    null
-  );
-}
-
 const COLUMN_TOLERANCE = 48;
-
-function neighbours(
-  found: readonly Spot[],
-  current: Spot,
-  direction: 'left' | 'right' | 'up' | 'down',
-): Spot[] {
-  const side = (spot: Spot): number =>
-    direction === 'left'
-      ? current.box.left - spot.box.right
-      : direction === 'right'
-        ? spot.box.left - current.box.right
-        : direction === 'up'
-          ? current.box.top - spot.box.bottom
-          : spot.box.top - current.box.bottom;
-
-  if (direction === 'up' || direction === 'down') {
-    const inNav = Boolean(current.element.closest('[data-tv-nav]'));
-    const inMain = Boolean(current.element.closest('[data-tv-main]'));
-    const candidates = found
-      .filter((spot) => {
-        if (spot.element === current.element || side(spot) <= -COLUMN_TOLERANCE) return false;
-        return Boolean(spot.element.closest('[data-tv-nav]')) === inNav
-          && Boolean(spot.element.closest('[data-tv-main]')) === inMain;
-      })
-      .sort((a, b) => side(a) - side(b));
-    const nearest = candidates[0];
-    if (!nearest) return [];
-
-    // A farther row must never win just because one of its cards overlaps the
-    // current button horizontally. Enter the immediate row first. Spotlight
-    // is a single action at the right edge, so its first vertical step lands
-    // at the left of the rail instead of jumping to whichever card is below it.
-    const row = candidates.filter((spot) => spot.row === nearest.row);
-    if (current.row === 'hero') return row.sort((a, b) => a.box.left - b.box.left);
-    const center = (current.box.left + current.box.right) / 2;
-    const distance = (spot: Spot) => Math.abs((spot.box.left + spot.box.right) / 2 - center);
-    return row.sort((a, b) => distance(a) - distance(b) || a.box.left - b.box.left);
-  }
-
-  const overlap = (spot: Spot): number =>
-    Math.min(current.box.bottom, spot.box.bottom) - Math.max(current.box.top, spot.box.top);
-  const beside = found.filter(
-    (spot) => spot.element !== current.element && side(spot) > -COLUMN_TOLERANCE && overlap(spot) > 0,
-  );
-  if (beside.length > 0) return beside.sort((a, b) => side(a) - side(b));
-
-  // Crossing out of the spine or a partially populated grid must never be a
-  // dead press, even when no control shares the current control's exact band.
-  return found
-    .filter((spot) => spot.element !== current.element && side(spot) > -COLUMN_TOLERANCE)
-    .sort((a, b) => side(a) - side(b));
-}
 
 export function walk(event: KeyboardEvent): boolean {
   if (ACTIVATE_KEYS.has(event.key)) {
@@ -176,7 +218,9 @@ export function walk(event: KeyboardEvent): boolean {
     // Native Enter activation differs between television keyboards and
     // Chromium key injection. The focused control is the contract either way.
     event.preventDefault();
-    if (!event.repeat) active.click();
+    if (!event.repeat && active.getAttribute('aria-disabled') !== 'true' && !active.hasAttribute('disabled')) {
+      active.click();
+    }
     return true;
   }
 
@@ -191,76 +235,33 @@ export function walk(event: KeyboardEvent): boolean {
 
   const direction = ARROW_KEYS[event.key];
   if (!direction) return false;
-  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-
-  // Horizontal movement is the common case. Only the current rail's geometry
-  // is relevant; measuring every card in every row made each press wait for a
-  // page-sized style and layout pass on low-powered television WebViews.
-  if (active && (direction === 'left' || direction === 'right')) {
-    const row = active.closest('[data-tv-row]')?.getAttribute('data-tv-row');
-    const current = row ? spot(active) : null;
-    if (row && current) {
-      const sameRow = spotsInRow(row).filter(
-        (candidate) => Math.abs(candidate.box.top - current.box.top) < 24,
-      );
-      const step = direction === 'left' ? -1 : 1;
-      const at = sameRow.findIndex((candidate) => candidate.element === active);
-      const next = sameRow[at + step];
-      if (next) {
-        focusSpot(next);
-        event.preventDefault();
-        return true;
-      }
-    }
-  }
-
-  const found = spots();
-  if (found.length === 0) return false;
-  const current = found.find((spot) => spot.element === active) ?? null;
-  if (!current) {
-    focusSpot(initialSpot(found));
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement) || !active.isConnected || !active.matches('[data-tv-focus]')) {
+    const first = initialTarget();
+    if (first) focusSpot(first);
     event.preventDefault();
     return true;
   }
 
-  const sameRow = found.filter(
-    (spot) => spot.row === current.row && Math.abs(spot.box.top - current.box.top) < 24,
-  );
+  const current = spot(active);
+  if (!current) {
+    const first = initialTarget();
+    if (first) focusSpot(first);
+    event.preventDefault();
+    return true;
+  }
+
+  let next: Spot | null = null;
   if (direction === 'left' || direction === 'right') {
-    const step = direction === 'left' ? -1 : 1;
-    const at = sameRow.findIndex((spot) => spot.element === current.element);
-    const next = sameRow[at + step];
-    if (next) {
-      focusSpot(next);
-      event.preventDefault();
-      return true;
+    next = horizontalTarget(active, current, direction);
+    if (!next && direction === 'right' && active.closest('[data-tv-nav]')) {
+      next = firstSpot(['[data-tv-main] [data-tv-entry]', '[data-tv-main] [data-tv-focus]']);
+    } else if (!next && direction === 'left' && active.closest('[data-tv-main]')) {
+      next = firstSpot(['[data-tv-nav] [aria-current="page"]', '[data-tv-nav] [data-tv-focus]']);
     }
+  } else {
+    next = verticalTarget(current, direction);
   }
-
-  if (direction === 'right' && current.element.closest('[data-tv-nav]')) {
-    const entry = found.find(
-      (spot) => spot.element.closest('[data-tv-main]') && spot.element.hasAttribute('data-tv-entry'),
-    );
-    const first = found.find((spot) => spot.element.closest('[data-tv-main]'));
-    const next = entry ?? first;
-    if (next) {
-      focusSpot(next);
-      event.preventDefault();
-      return true;
-    }
-  }
-  if (direction === 'left' && current.element.closest('[data-tv-main]')) {
-    const activePage = found.find(
-      (spot) => spot.element.closest('[data-tv-nav]') && spot.element.getAttribute('aria-current') === 'page',
-    );
-    if (activePage) {
-      focusSpot(activePage);
-      event.preventDefault();
-      return true;
-    }
-  }
-
-  const next = neighbours(found, current, direction)[0];
   if (next) focusSpot(next);
   event.preventDefault();
   return true;
@@ -308,13 +309,7 @@ export function useSpatialNav(): void {
         markLit(active);
         return;
       }
-      const found = spots();
-      if (found.length === 0) return;
-      const wasContent = Boolean(lastContentElement && !document.contains(lastContentElement));
-      const content = found.find(
-        (spot) => spot.element.closest('[data-tv-main]') && spot.element.hasAttribute('data-tv-entry'),
-      ) ?? found.find((spot) => spot.element.closest('[data-tv-main]'));
-      focusSpot(wasContent ? (content ?? initialSpot(found)) : initialSpot(found));
+      focusSpot(initialTarget());
     };
     const schedule = () => {
       window.cancelAnimationFrame(frame);

@@ -83,28 +83,30 @@ function WatchMessage({
           </div>
         ) : null}
         <div className="mt-10 flex items-center justify-center gap-3">
-          <button
-            type="button"
+          <div
+            role="button"
+            tabIndex={0}
             data-tv-focus=""
             data-tv-back=""
             data-tv-entry={onRetry ? undefined : ''}
             onClick={tvGoBack}
-            className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.035] px-5 py-3 text-sm font-semibold text-white/60 focus-visible:border-white focus-visible:text-white focus-visible:shadow-[0_0_0_2px_rgba(255,255,255,0.28)] data-[tv-lit=true]:border-white data-[tv-lit=true]:text-white data-[tv-lit=true]:shadow-[0_0_0_2px_rgba(255,255,255,0.28)]"
+            className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.035] px-5 py-3 text-sm font-semibold text-white/60 focus-visible:border-white focus-visible:text-white data-[tv-lit=true]:border-white data-[tv-lit=true]:text-white"
           >
             <ArrowLeft className="h-4 w-4" aria-hidden />
             Back to browse
-          </button>
+          </div>
           {onRetry ? (
-            <button
-              type="button"
+            <div
+              role="button"
+              tabIndex={0}
               data-tv-focus=""
               data-tv-entry=""
               onClick={onRetry}
-              className="inline-flex items-center gap-2 rounded-xl bg-white px-5 py-3 text-sm font-bold text-[#111216] focus-visible:shadow-[0_0_0_2px_rgba(255,255,255,0.45)] data-[tv-lit=true]:shadow-[0_0_0_2px_rgba(255,255,255,0.45)]"
+              className="inline-flex items-center gap-2 rounded-xl bg-white px-5 py-3 text-sm font-bold text-[#111216]"
             >
               <RotateCcw className="h-4 w-4" aria-hidden />
               Try again
-            </button>
+            </div>
           ) : null}
         </div>
       </div>
