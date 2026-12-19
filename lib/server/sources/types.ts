@@ -42,6 +42,9 @@ export interface SourceCandidate {
   readonly quality: string;
   /** The network the feed belongs to ("ESPN"); empty when it names none. */
   readonly network: string;
+  /** The sport and league of the provider event, when known. */
+  readonly sport?: string;
+  readonly league?: string;
   /**
    * The provider's own event this feed belongs to.
    *

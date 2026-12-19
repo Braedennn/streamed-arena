@@ -14,7 +14,7 @@
 // measured; the app hosts the qualities separately, so all of them are kept.
 
 import { upstreamPeek, upstreamText } from '@/lib/server/upstream';
-import { looksLikeMedia } from '@/lib/server/media/format';
+import { looksLikeMedia, primaryAudioLanguage } from '@/lib/server/media/format';
 import {
   audioRendition,
   parseVariants,
@@ -25,6 +25,7 @@ import {
 
 const MANIFEST_TIMEOUT_MS = 6_000;
 const SEGMENT_TIMEOUT_MS = 4_000;
+const SNIFF_BYTES = 2_048;
 
 /**
  * How many times a door is asked before the feed is given up on.
@@ -59,6 +60,8 @@ export interface DirectProbe {
   /** Seconds between the newest segment and now. */
   readonly edgeAgeSeconds: number;
   readonly mediaSequence: number;
+  /** Primary audio language read from the probed segment, when present. */
+  readonly audioLanguage: string | null;
   /** Why the feed was refused - empty when it plays. */
   readonly reason: string;
 }
@@ -207,6 +210,7 @@ export async function probeCandidate(
     latencyMs: Date.now() - started,
     edgeAgeSeconds: Number.NaN,
     mediaSequence: 0,
+    audioLanguage: null,
     reason,
   });
 
@@ -253,18 +257,23 @@ export async function probeCandidate(
   if (!newest) return failed('the feed has no segments');
 
   // The bytes have to be video: a carrier that answers with a picture is not
-  // a feed.
+  // a feed. The sniff includes enough transport packets to read the PMT's
+  // audio-language descriptors as well.
+  let audioLanguage: string | null = null;
   const segmentPlays = async (segment: Segment): Promise<boolean> => {
     for (let attempt = 1; attempt <= DOOR_ATTEMPTS; attempt += 1) {
       if (options.signal?.aborted) return false;
       try {
-        const peek = await upstreamPeek(segment.uri, 376, {
+        const peek = await upstreamPeek(segment.uri, SNIFF_BYTES, {
           headers: { accept: '*/*', ...options.headers, ...(referers[0] ? { referer: referers[0] } : {}) },
           timeoutMs: SEGMENT_TIMEOUT_MS,
           guardExternal: options.guardExternal,
           signal: options.signal,
         });
-        if (peek.status >= 200 && peek.status < 300) return looksLikeMedia(peek.head);
+        if (peek.status >= 200 && peek.status < 300 && looksLikeMedia(peek.head)) {
+          audioLanguage = audioLanguage ?? primaryAudioLanguage(peek.head);
+          return true;
+        }
       } catch {
         // A door that did not answer at all is asked again.
       }
@@ -309,6 +318,7 @@ export async function probeCandidate(
     latencyMs: Date.now() - started,
     edgeAgeSeconds,
     mediaSequence,
+    audioLanguage,
     reason: '',
   };
 }

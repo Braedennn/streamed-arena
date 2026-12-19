@@ -296,35 +296,86 @@ export function parseVariants(body: string, baseUrl: string): PlaylistVariant[] 
   return variants;
 }
 
-/** The default external audio track paired with a video variant. */
+function normalizeAudioText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+/** True for Spanish commentary tracks, regardless of how the provider labels them. */
+export function isSpanishAudio(rendition: Pick<PlaylistAudio, 'name' | 'language'>): boolean {
+  const language = rendition.language?.trim().toLowerCase() ?? '';
+  if (/^(es|spa|esp)(?:[-_]|$)/.test(language) || language === 'spanish') return true;
+  const name = normalizeAudioText(rendition.name);
+  return /\b(spanish|espanol|castellano|latino|latina|mexico|mexicano)\b/.test(name);
+}
+
+/** True when any string names American football (NFL or college football). */
+export function isAmericanFootball(...values: readonly (string | null | undefined)[]): boolean {
+  const text = values.filter(Boolean).join(' ').toLowerCase();
+  if (!text) return false;
+  return (
+    /\bamerican[\s-]*football\b/.test(text) ||
+    /\bcollege[\s-]*football\b/.test(text) ||
+    /(?:^|[^a-z])ncaaf(?:[^a-z]|$)/.test(text) ||
+    /(?:^|[^a-z])nfl(?:[^a-z]|$)/.test(text) ||
+    /espn_football_(?:nfl|college-football)_/.test(text)
+  );
+}
+
+function isEnglishAudio(rendition: Pick<PlaylistAudio, 'name' | 'language'>): boolean {
+  const language = rendition.language?.trim().toLowerCase() ?? '';
+  if (/^(en|eng)(?:[-_]|$)/.test(language) || language === 'english') return true;
+  const name = normalizeAudioText(rendition.name);
+  return /\b(english|ingles)\b/.test(name);
+}
+
+/**
+ * Picks the external audio track paired with a video variant.
+ *
+ * Providers frequently mark a Spanish commentary rendition as DEFAULT=YES or
+ * list it first. Prefer an explicit English track, then any non-Spanish
+ * default, and keep Spanish as the last resort.
+ */
 export function audioRendition(
   body: string,
   baseUrl: string,
   groupId: string,
 ): PlaylistAudio | null {
   if (!groupId) return null;
-  const renditions: (PlaylistAudio & { preferred: boolean })[] = [];
+  const renditions: (PlaylistAudio & { score: number; order: number })[] = [];
+  let order = 0;
   for (const raw of body.split(/\r?\n/)) {
     const line = raw.trim();
-    if (!line.startsWith('#EXT-X-MEDIA:') || attribute(line, 'TYPE') !== 'AUDIO') continue;
+    if (!line.startsWith('#EXT-X-MEDIA:') || (attribute(line, 'TYPE') ?? '').toUpperCase() !== 'AUDIO') continue;
     if (attribute(line, 'GROUP-ID') !== groupId) continue;
     const rawUri = attribute(line, 'URI');
     if (!rawUri) continue;
     const uri = resolveUri(rawUri, baseUrl);
     if (!uri) continue;
+    const name = attribute(line, 'NAME') ?? 'Audio';
+    const language = attribute(line, 'LANGUAGE') ?? undefined;
+    let score = 0;
+    if (isSpanishAudio({ name, language })) score -= 1_000;
+    if (isEnglishAudio({ name, language })) score += 1_000;
+    if ((attribute(line, 'DEFAULT') ?? '').toUpperCase() === 'YES') score += 100;
+    else if ((attribute(line, 'AUTOSELECT') ?? '').toUpperCase() === 'YES') score += 50;
     renditions.push({
       uri,
       groupId,
-      name: attribute(line, 'NAME') ?? 'Audio',
-      language: attribute(line, 'LANGUAGE') ?? undefined,
+      name,
+      language,
       channels: attribute(line, 'CHANNELS') ?? undefined,
-      preferred: attribute(line, 'DEFAULT') === 'YES' || attribute(line, 'AUTOSELECT') === 'YES',
+      score,
+      order: order++,
     });
   }
-  renditions.sort((a, b) => Number(b.preferred) - Number(a.preferred));
+  renditions.sort((a, b) => b.score - a.score || a.order - b.order);
   const selected = renditions[0];
   if (!selected) return null;
-  const { preferred: _preferred, ...rendition } = selected;
+  const { score: _score, order: _order, ...rendition } = selected;
   return rendition;
 }
 

@@ -31,6 +31,8 @@ import { providerMatchName } from '@/lib/server/streamfree';
 import { resolveDirectSources } from '@/lib/server/direct/resolve';
 import { probeCandidate, refusedByProbe } from '@/lib/server/direct/probe';
 import { automaticQualityAllowed } from '@/lib/server/media/quality';
+import { isAmericanFootball, isSpanishAudio } from '@/lib/server/media/playlist';
+import { isSpanishLanguage } from '@/lib/server/media/format';
 import { providerFeedsFor, providerMatchById, providerMatchesForMatch } from '@/lib/server/sources/providers';
 import { preferNamedBroadcasts } from '@/lib/server/sources/broadcast';
 import { isEmbedPage } from '@/lib/server/sources/providers/embed';
@@ -287,8 +289,17 @@ function providerCandidatesOf(
     ),
   );
 
+  const foreignCommentaryStation = /\b(deportes|espanol|spanish|latino|latina|univision|telemundo|france|francais|brazil|brasil|portugal|portuguese|deutsch|german|italiano|italian|arabic|turkish|russian|polish|dutch|swedish|norwegian|danish|finnish|greek|japanese|korean|chinese)\b/i;
+
   for (const candidate of selected) {
     const feed = candidate.feed;
+    if (
+      isAmericanFootball(candidate.event.sport, candidate.event.league, candidate.event.title, feed.title) &&
+      foreignCommentaryStation.test(feed.title || '')
+    ) {
+      trace(`skipped foreign-language commentary station ${feed.title}`);
+      continue;
+    }
     // The page of a feed the app has to open for itself. It is a door when
     // the page is one the app's own browser is allowed to open.
     const page =
@@ -319,6 +330,8 @@ function providerCandidatesOf(
       referers: feed.referers,
       quality: feed.quality,
       network: candidate.event.network,
+      sport: candidate.event.sport,
+      league: candidate.event.league,
       eventId: candidate.event.id,
     });
   }
@@ -414,6 +427,7 @@ async function measure(
   candidates: readonly SourceCandidate[],
   onMeasured?: (source: ResolvedSource) => void,
   signal?: AbortSignal,
+  options: { readonly rejectSpanishAudio?: boolean } = {},
 ): Promise<ResolvedSource[]> {
   const results: ResolvedSource[] = [];
   const isFallback = (candidate: SourceCandidate) => candidate.providerId === 'api:ak47live';
@@ -439,6 +453,12 @@ async function measure(
         if (index >= toProbe.length) return;
         const candidate = toProbe[index];
         if (!candidate) return;
+        const rejectSpanish = options.rejectSpanishAudio === true ||
+          isAmericanFootball(candidate.sport, candidate.league, candidate.title, candidate.eventId);
+        if (rejectSpanish && candidate.audio && isSpanishAudio(candidate.audio)) {
+          trace(`skipped Spanish commentary feed ${candidate.providerId} ${candidate.title}`);
+          continue;
+        }
 
         // The provider's own player: there is nothing to fetch and nothing to
         // measure - the feed is inside the provider's page. It is still
@@ -495,6 +515,10 @@ async function measure(
             // Native doors remain retryable. The bounded fallback is offered
             // only after it has proved a playlist and actual media bytes.
             if (!isFallback(candidate)) results.push(unmeasuredOf(candidate));
+            continue;
+          }
+          if (probe.ok && rejectSpanish && isSpanishLanguage(probe.audioLanguage)) {
+            trace(`skipped Spanish commentary feed ${candidate.providerId} ${candidate.title} (${probe.audioLanguage})`);
             continue;
           }
           trace(
@@ -656,10 +680,11 @@ async function addLaterFeeds(
   store: Map<string, CacheEntry>,
   feeds: readonly ProviderFeedCandidate[],
   networks: readonly string[],
+  rejectSpanishAudio = false,
 ): Promise<void> {
   const candidates = providerCandidatesOf(feeds, networks);
   if (candidates.length === 0) return;
-  const measured = await measure(candidates);
+  const measured = await measure(candidates, undefined, undefined, { rejectSpanishAudio });
   mergeLaterSources(streamKey, store, measured);
 }
 
@@ -777,7 +802,16 @@ async function buildMatchSources(
         signal,
       });
       trace(`${streamKey}: AK47 matched candidates=${candidates.length}`);
-      const measured = await measure(candidates, undefined, signal);
+      const measured = await measure(candidates, undefined, signal, {
+        rejectSpanishAudio: isAmericanFootball(
+          game?.sport,
+          game?.league,
+          game?.category,
+          game?.title,
+          streamKey,
+          providerName,
+        ),
+      });
       trace(`${streamKey}: AK47 playable candidates=${measured.length}`);
       return measured;
     },
@@ -824,6 +858,14 @@ async function buildNativeMatchSources(
 ): Promise<SourceResolution> {
   const resolved = entry.resolution.sources as ResolvedSource[];
   const { strict, game, providerName } = context;
+  const americanFootball = isAmericanFootball(
+    game?.sport,
+    game?.league,
+    game?.category,
+    game?.title,
+    streamKey,
+    providerName,
+  );
 
   // The carrier's own feed of this game - only when the app is on its own.
   if (strict && game) {
@@ -859,7 +901,9 @@ async function buildNativeMatchSources(
       }
     });
     const freeBackup = freeChannels.then(async (candidates) => {
-      mergeLaterSources(streamKey, store, await measure(candidates, onMeasured));
+      mergeLaterSources(streamKey, store, await measure(candidates, onMeasured, undefined, {
+        rejectSpanishAudio: americanFootball,
+      }));
     });
     const backups = Promise.all([directBackup, freeBackup]).then(() => undefined);
 
@@ -867,7 +911,7 @@ async function buildNativeMatchSources(
     // STRMfree is preferred when it carries the match. The other providers
     // resolve in parallel and are added as failover when they answer.
     const providerFeeds = await providerCandidates(matches, game?.networks ?? [], (more) => {
-      void addLaterFeeds(streamKey, store, more, game?.networks ?? []);
+      void addLaterFeeds(streamKey, store, more, game?.networks ?? [], americanFootball);
     });
     trace(
       `${streamKey}: strict=${strict} provider=${providerName || '(none)'} matches=${
@@ -877,7 +921,9 @@ async function buildNativeMatchSources(
     if (providerFeeds.length > 0) {
       // Every feed the providers publish is measured or kept - none of them
       // is thrown away before it has had its chance to answer.
-      appendSources(resolved, await measure(providerFeeds, onMeasured));
+      appendSources(resolved, await measure(providerFeeds, onMeasured, undefined, {
+        rejectSpanishAudio: americanFootball,
+      }));
     }
 
     // Direct carriers and free channels are failover. A playable STRMfree

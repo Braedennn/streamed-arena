@@ -159,6 +159,13 @@ const CITY_ABBREVIATIONS: Record<string, string> = {
   phx: 'phoenix',
   okc: 'oklahoma city',
   psg: 'paris saintgermain',
+  byu: 'brigham young',
+  uconn: 'connecticut',
+  ucf: 'central florida',
+  smu: 'southern methodist',
+  tcu: 'texas christian',
+  lsu: 'louisiana state',
+  pitt: 'pittsburgh',
 };
 
 function normalizeTeamName(name: string): string {

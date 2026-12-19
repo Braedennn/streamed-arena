@@ -56,6 +56,128 @@ export function looksLikeAudio(head: Buffer): boolean {
   return false;
 }
 
+function normalizedLanguage(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9-]/g, '').toLowerCase().replace(/[-_].*$/, '');
+}
+
+/** True when an ISO 639 language code names Spanish. */
+export function isSpanishLanguage(language: string | null | undefined): boolean {
+  const code = normalizedLanguage(language ?? '');
+  return code === 'es' || code === 'spa' || code === 'esp' || code === 'spanish';
+}
+
+/**
+ * Reads the language descriptors of the audio streams in an MPEG-TS segment.
+ *
+ * Providers often deliver commentary as one muxed transport stream and mark
+ * its language in the PMT's ISO 639 descriptor. Reading that descriptor lets
+ * the server refuse a Spanish-only football feed before it reaches a player.
+ */
+export function mpegTsAudioLanguages(body: Buffer): string[] {
+  if (body.length < 188 || body[0] !== 0x47) return [];
+  const pmtPids = new Set<number>();
+  const languages: string[] = [];
+  const seen = new Set<string>();
+  const pending = new Map<number, { data: Buffer; total: number }>();
+
+  const parseProgramMap = (section: Buffer) => {
+    if (section.length < 16) return;
+    const sectionLength = ((section[1]! & 0x0f) << 8) | section[2]!;
+    const end = Math.min(section.length, 3 + sectionLength - 4);
+    const programInfoLength = ((section[10]! & 0x0f) << 8) | section[11]!;
+    let index = 12 + programInfoLength;
+    while (index + 5 <= end) {
+      const streamType = section[index]!;
+      const infoLength = ((section[index + 3]! & 0x0f) << 8) | section[index + 4]!;
+      let descriptor = index + 5;
+      const descriptorEnd = Math.min(end, descriptor + infoLength);
+      while (descriptor + 2 <= descriptorEnd) {
+        const tag = section[descriptor]!;
+        const length = section[descriptor + 1]!;
+        const value = descriptor + 2;
+        if (tag === 0x0a && length >= 4 && value + 3 <= descriptorEnd) {
+          const language = normalizedLanguage(section.subarray(value, value + 3).toString('latin1'));
+          const audio = streamType === 0x03 || streamType === 0x04 ||
+            streamType === 0x0f || streamType === 0x11 || streamType === 0x81;
+          if (audio && language && !seen.has(language)) {
+            seen.add(language);
+            languages.push(language);
+          }
+        }
+        descriptor = value + length;
+      }
+      index += 5 + infoLength;
+    }
+  };
+
+  const handleSection = (pid: number, section: Buffer) => {
+    if (section.length < 3) return;
+    const sectionLength = ((section[1]! & 0x0f) << 8) | section[2]!;
+    const total = 3 + sectionLength;
+    if (total > section.length) return;
+    const clean = section.subarray(0, total);
+    if (pid === 0) {
+      if (clean.length < 12) return;
+      const end = Math.min(clean.length, total - 4);
+      for (let index = 8; index + 4 <= end; index += 4) {
+        const program = (clean[index]! << 8) | clean[index + 1]!;
+        const mapPid = ((clean[index + 2]! & 0x1f) << 8) | clean[index + 3]!;
+        if (program !== 0) pmtPids.add(mapPid);
+      }
+      return;
+    }
+    if (!pmtPids.has(pid)) return;
+    parseProgramMap(clean);
+  };
+
+  for (let offset = 0; offset + 188 <= body.length; offset += 188) {
+    if (body[offset] !== 0x47) continue;
+    const pusi = (body[offset + 1]! & 0x40) !== 0;
+    const pid = ((body[offset + 1]! & 0x1f) << 8) | body[offset + 2]!;
+    const adaptation = (body[offset + 3]! >> 4) & 0x03;
+    let start = offset + 4;
+    if (adaptation === 2 || adaptation === 3) {
+      if (start >= offset + 188) continue;
+      start += 1 + body[start]!;
+    }
+    if (start >= offset + 188) continue;
+    let payload = body.subarray(start, offset + 188);
+    if (pusi) {
+      if (payload.length === 0) continue;
+      const pointer = payload[0]!;
+      const sectionStart = 1 + pointer;
+      if (sectionStart >= payload.length) continue;
+      payload = payload.subarray(sectionStart);
+      if (payload.length < 3) continue;
+      const sectionLength = ((payload[1]! & 0x0f) << 8) | payload[2]!;
+      const total = 3 + sectionLength;
+      if (total <= payload.length) {
+        handleSection(pid, payload.subarray(0, total));
+        pending.delete(pid);
+      } else {
+        pending.set(pid, { data: Buffer.from(payload), total });
+      }
+    } else {
+      const partial = pending.get(pid);
+      if (partial) {
+        const needed = partial.total - partial.data.length;
+        partial.data = Buffer.concat([partial.data, payload.subarray(0, Math.max(0, needed))]);
+        if (partial.data.length >= partial.total) {
+          handleSection(pid, partial.data);
+          pending.delete(pid);
+        }
+      }
+    }
+    if (languages.length > 0) break;
+  }
+  return languages;
+}
+
+/** The language of the first audio stream described in the media, when known. */
+export function primaryAudioLanguage(body: Buffer): string | null {
+  return mpegTsAudioLanguages(unwrapMedia(body))[0] ?? null;
+}
+
 /**
  * True when a transport stream starts here.
  *

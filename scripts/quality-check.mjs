@@ -5,11 +5,14 @@ import {
   bestVariant,
   buildLocalMasterPlaylist,
   buildLocalPlaylist,
+  isAmericanFootball,
+  isSpanishAudio,
   parsePlaylist,
   parseVariants,
   qualityOf,
   rankedVariants,
 } from '../lib/server/media/playlist.ts';
+import { isSpanishLanguage, mpegTsAudioLanguages } from '../lib/server/media/format.ts';
 import {
   currentUpstream,
   doorRank,
@@ -97,6 +100,61 @@ const english = audioRendition(audioMaster, 'https://example.test/live/master.m3
 assert.equal(english?.uri, 'https://example.test/live/audio.m3u8');
 assert.equal(english?.name, 'English');
 assert.equal(audioRendition(audioMaster, 'https://example.test/live/master.m3u8', 'missing'), null);
+
+const mixedAudioMaster = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio_0",NAME="Español",LANGUAGE="es",DEFAULT=YES,AUTOSELECT=YES,URI="spanish.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio_0",NAME="English",LANGUAGE="en-US",DEFAULT=NO,AUTOSELECT=YES,URI="english.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=7000000,RESOLUTION=1920x1080,AUDIO="audio_0"
+video.m3u8
+`;
+assert.equal(
+  audioRendition(mixedAudioMaster, 'https://example.test/live/master.m3u8', 'audio_0')?.uri,
+  'https://example.test/live/english.m3u8',
+  'English commentary beats a Spanish commentary track marked DEFAULT=YES',
+);
+const nameOnlySpanish = mixedAudioMaster.replace('NAME="Español",LANGUAGE="es"', 'NAME="Spanish",LANGUAGE=""');
+assert.equal(
+  audioRendition(nameOnlySpanish, 'https://example.test/live/master.m3u8', 'audio_0')?.uri,
+  'https://example.test/live/english.m3u8',
+  'Spanish name is detected even without a language tag',
+);
+const unlabeledDefault = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio_0",NAME="Audio 1",DEFAULT=NO,URI="first.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio_0",NAME="Audio 2",DEFAULT=YES,URI="second.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=7000000,RESOLUTION=1920x1080,AUDIO="audio_0"
+video.m3u8
+`;
+assert.equal(
+  audioRendition(unlabeledDefault, 'https://example.test/live/master.m3u8', 'audio_0')?.uri,
+  'https://example.test/live/second.m3u8',
+  'without language labels the declared default track still wins',
+);
+assert.equal(isSpanishAudio({ name: 'Español', language: 'es-419' }), true);
+assert.equal(isSpanishAudio({ name: 'English', language: 'eng' }), false);
+assert.equal(isAmericanFootball('BYU Cougars vs Indiana Hoosiers', 'espn_football_college-football_401874295'), true);
+assert.equal(isAmericanFootball('ncaaf — indiana vs brigham young', 'ncaaf'), true);
+assert.equal(isAmericanFootball('Arsenal vs Chelsea', 'soccer'), false);
+
+// Minimal PAT + PMT transport packets with an AAC stream language descriptor.
+const makePatPacket = () => {
+  const p = Buffer.alloc(188, 0xff);
+  p[0] = 0x47; p[1] = 0x40; p[2] = 0; p[3] = 0x10; p[4] = 0;
+  Buffer.from('00b00d0001c100000001f00000000000', 'hex').copy(p, 5);
+  return p;
+};
+const makePmtPacket = () => {
+  const p = Buffer.alloc(188, 0xff);
+  p[0] = 0x47; p[1] = 0x50; p[2] = 0; p[3] = 0x10; p[4] = 0;
+  Buffer.from('02b01d0001c10000e100f0001be100f0000fe101f0060a0465732d0000000000', 'hex').copy(p, 5);
+  return p;
+};
+assert.deepEqual(
+  mpegTsAudioLanguages(Buffer.concat([makePatPacket(), makePmtPacket()])),
+  ['es'],
+  'Spanish language descriptor is detected in muxed American football TS media',
+);
+assert.equal(isSpanishLanguage('es-'), true);
+assert.equal(isSpanishLanguage('eng'), false);
 const localMaster = buildLocalMasterPlaylist({
   channelId: 'match__src',
   audioChannelId: 'match-audio__src',

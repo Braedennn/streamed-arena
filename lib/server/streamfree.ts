@@ -43,7 +43,8 @@ import type { BroadcastFacts } from '@/lib/broadcasters';
 import { isCollegeFootball, isSkycastFeed, isSkycastMatchup, skycastGames } from '@/lib/server/espn-watch';
 import { approveOrigin } from '@/lib/server/origins';
 import { channelIdFor } from '@/lib/server/media/channels';
-import { looksLikeMedia } from '@/lib/server/media/format';
+import { isSpanishLanguage, looksLikeMedia, primaryAudioLanguage } from '@/lib/server/media/format';
+import { isAmericanFootball } from '@/lib/server/media/playlist';
 import { advertisementReason } from '@/lib/server/media/ad';
 import {
   MIRROR_HOST,
@@ -818,6 +819,8 @@ interface ManifestProbe {
   /** When this probe finished - the instant its stamp was read at. */
   readonly probedAtMs: number;
   readonly alive: boolean;
+  /** Primary audio language read from the sniffed segment, when present. */
+  readonly audioLanguage: string | null;
 }
 
 function parseManifest(text: string): { mediaSequence: number; segments: string[] } {
@@ -861,7 +864,7 @@ async function fetchManifest(
 }
 
 /** How many bytes of a segment are enough to recognise the media format. */
-const SNIFF_BYTES = 376;
+const SNIFF_BYTES = 2_048;
 
 /**
  * Do these bytes look like something a player can play?
@@ -886,6 +889,7 @@ async function probeManifest(
     edgeStampMs: Number.NaN,
     probedAtMs: Date.now(),
     alive: false,
+    audioLanguage: null,
   };
 
   const manifest = await fetchManifest(manifestUrl, referers);
@@ -915,6 +919,7 @@ async function probeManifest(
       edgeStampMs: Number.NaN,
       probedAtMs: Date.now(),
       alive: false,
+      audioLanguage: null,
     };
   }
 
@@ -926,6 +931,7 @@ async function probeManifest(
       edgeStampMs: Number.NaN,
       probedAtMs: Date.now(),
       alive: false,
+      audioLanguage: null,
     };
   }
 
@@ -942,6 +948,7 @@ async function probeManifest(
   const candidates = segments.slice(-3).reverse();
   let edgeStampMs = Number.NaN;
   let alive = false;
+  let audioLanguage: string | null = null;
   for (const raw of candidates) {
     let segmentUrl = raw;
     try {
@@ -961,6 +968,7 @@ async function probeManifest(
         });
         if (response.status >= 200 && response.status < 300) {
           if (!looksLikeMedia(response.head)) break;
+          audioLanguage = audioLanguage ?? primaryAudioLanguage(response.head);
           alive = true;
           const lastModified = response.headers['last-modified'];
           const raw2 = Array.isArray(lastModified) ? lastModified[0] : lastModified;
@@ -979,7 +987,15 @@ async function probeManifest(
     if (alive) break;
   }
 
-  return { ok: true, latencyMs, mediaSequence, edgeStampMs, probedAtMs: Date.now(), alive };
+  return {
+    ok: true,
+    latencyMs,
+    mediaSequence,
+    edgeStampMs,
+    probedAtMs: Date.now(),
+    alive,
+    audioLanguage,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1298,11 +1314,18 @@ export async function resolveServers(streamKey: string): Promise<ResolvedPool> {
   // may not have switched the match on yet, and the feed behind the door is
   // the right one all the same. The server reads it again and again, and the
   // game plays the moment the door answers.
+  const rejectSpanishAudio = isAmericanFootball(
+    streamKey,
+    board.view.category,
+    board.view.league,
+    board.view.name,
+  );
   const byId = new Map<string, ResolvedServer>();
   for (const entry of probes) {
     if (!entry) continue;
     const { candidate, probe } = entry;
     if (probe.ok && !probe.alive) continue;
+    if (rejectSpanishAudio && probe.audioLanguage && isSpanishLanguage(probe.audioLanguage)) continue;
     const alive = probe.ok && probe.alive;
     const edgeAgeSeconds = alive ? edgeAgeFor(probe) : Number.NaN;
     const id = `${candidate.slot}-${candidate.quality}-${candidate.backend}`;
