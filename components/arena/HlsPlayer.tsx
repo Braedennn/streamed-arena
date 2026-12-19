@@ -102,7 +102,32 @@ export function HlsPlayer({ src, onError, onPlaying, fixture }: HlsPlayerProps) 
       onErrorRef.current?.(message);
     };
     pausedByViewer.current = false;
-    const stopWatching = watchPlayback(video, fail, () => pausedByViewer.current);
+    let hasPlayed = false;
+    let stallRetries = 0;
+    const markPlayed = () => {
+      hasPlayed = true;
+      stallRetries = 0;
+    };
+    video.addEventListener('playing', markPlayed);
+    const stopWatching = watchPlayback(video, (message) => {
+      if (cancelled) return false;
+      if (!hasPlayed) {
+        fail(message);
+        return false;
+      }
+      stallRetries += 1;
+      if (stallRetries <= 1) {
+        try {
+          hlsRef.current?.startLoad();
+        } catch {
+          // Keep watching; the server also fails over upstreams behind the playlist.
+        }
+        setStatus((value) => (value === 'error' ? value : 'loading'));
+        return true;
+      }
+      fail(message);
+      return false;
+    }, () => pausedByViewer.current);
 
     const boot = async () => {
 
@@ -244,6 +269,7 @@ export function HlsPlayer({ src, onError, onPlaying, fixture }: HlsPlayerProps) 
     return () => {
       cancelled = true;
       stopWatching();
+      video.removeEventListener('playing', markPlayed);
       playWhenBufferedRef.current = () => undefined;
       hlsRef.current?.destroy();
       hlsRef.current = null;

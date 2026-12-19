@@ -205,11 +205,6 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
     }
     if (retriedRef.current) return;
     retriedRef.current = true;
-    if (directServer.channelId) {
-      void fetch(`/api/media/status?channel=${encodeURIComponent(directServer.channelId)}&drop=current`, {
-        method: 'POST', signal: AbortSignal.timeout(8_000),
-      }).catch(() => undefined);
-    }
     retryTimerRef.current = window.setTimeout(() => {
       retryTimerRef.current = null;
       setReloadToken((value) => value + 1);

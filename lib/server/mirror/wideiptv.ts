@@ -40,6 +40,8 @@ interface SlugEntry {
 
 /** The slug of every channel the app has read, by the channel's id. */
 const slugs = new Map<string, SlugEntry>();
+/** One slug lookup in flight per channel, shared by both door callers. */
+const slugInFlight = new Map<string, Promise<string | null>>();
 
 function cachedSlug(channelId: number | string): string | null {
   const entry = slugs.get(String(channelId));
@@ -80,30 +82,42 @@ async function readPage(url: string, referer: string): Promise<string | null> {
 async function slugOf(channelId: number | string): Promise<string | null> {
   const kept = cachedSlug(channelId);
   if (kept) return kept;
+  const key = String(channelId);
+  const running = slugInFlight.get(key);
+  if (running) return running;
 
-  for (const site of SITES) {
-    const body = await readPage(`${site}/player/stream-${channelId}.php`, `${site}/watch.php?id=${channelId}`);
-    if (!body) continue;
-    const iframe =
-      body.match(/<iframe[^>]+id="thatframe"[^>]+src="([^"]+)"/i)?.[1] ??
-      body.match(/<iframe[^>]+src="([^"]+)"[^>]+id="thatframe"/i)?.[1];
-    if (!iframe) continue;
-    try {
-      const frame = new URL(iframe, `${site}/`);
-      let slug = frame.searchParams.get('stream');
-      if (!slug) {
-        const wrapper = await readPage(frame.toString(), `${site}/player/stream-${channelId}.php`);
-        slug = wrapper ? wrapperSlug(wrapper) : null;
+  const work = (async (): Promise<string | null> => {
+    for (const site of SITES) {
+      const body = await readPage(`${site}/player/stream-${channelId}.php`, `${site}/watch.php?id=${channelId}`);
+      if (!body) continue;
+      const iframe =
+        body.match(/<iframe[^>]+id="thatframe"[^>]+src="([^"]+)"/i)?.[1] ??
+        body.match(/<iframe[^>]+src="([^"]+)"[^>]+id="thatframe"/i)?.[1];
+      if (!iframe) continue;
+      try {
+        const frame = new URL(iframe, `${site}/`);
+        let slug = frame.searchParams.get('stream');
+        if (!slug) {
+          const wrapper = await readPage(frame.toString(), `${site}/player/stream-${channelId}.php`);
+          slug = wrapper ? wrapperSlug(wrapper) : null;
+        }
+        if (!slug) continue;
+        slugs.set(key, { slug, at: Date.now() });
+        return slug;
+      } catch {
+        // A malformed wrapper is only this door failing; the other mirror door
+        // and the next schedule domain remain available.
       }
-      if (!slug) continue;
-      slugs.set(String(channelId), { slug, at: Date.now() });
-      return slug;
-    } catch {
-      // A malformed wrapper is only this door failing; the other mirror door
-      // and the next schedule domain remain available.
     }
+    return null;
+  })();
+
+  slugInFlight.set(key, work);
+  try {
+    return await work;
+  } finally {
+    slugInFlight.delete(key);
   }
-  return null;
 }
 
 /**
@@ -119,6 +133,39 @@ export async function wideIptvPlayer(channel: number | string): Promise<string |
   return slug ? `${WIDEIPTV}/player/${encodeURIComponent(slug)}` : null;
 }
 
+function playlistFromPlayerPage(body: string): string | null {
+  // The address, the way the player of that page is given it.
+  const address = body.match(/streamUrl:\s*"((?:\\\/|[^"])+)"/)?.[1];
+  if (!address) return null;
+  const manifestUrl = address.replace(/\\\//g, '/');
+  return manifestUrl.startsWith('http') && manifestUrl.includes('.m3u8') ? manifestUrl : null;
+}
+
+/**
+ * Renews the playlist of a player page directly.
+ *
+ * The provider's token lives for a few minutes; asking only that player page
+ * mints a fresh one without re-reading the schedule or every other channel
+ * of the event. This is the path used when a playing feed is nearing its
+ * token expiry.
+ */
+export async function wideIptvManifestFromPlayer(playerUrl: string): Promise<string | null> {
+  let url: URL;
+  try {
+    url = new URL(playerUrl);
+  } catch {
+    return null;
+  }
+  if (!/(^|\.)wideiptv\.top$/i.test(url.hostname) || !url.pathname.startsWith('/player/')) return null;
+  const slug = decodeURIComponent(url.pathname.slice('/player/'.length)).replace(/\/+$/, '');
+  if (!slug) return null;
+  const body = await readPage(
+    `${WIDEIPTV}/player/${encodeURIComponent(slug)}`,
+    `${WIDEIPTV}/daddy.php?stream=${encodeURIComponent(slug)}`,
+  );
+  return body ? playlistFromPlayerPage(body) : null;
+}
+
 /**
  * The playlist of a channel, minted by its second door.
  *
@@ -132,11 +179,5 @@ export async function wideIptvManifestUrl(channel: number | string): Promise<str
 
   const playerUrl = `${WIDEIPTV}/player/${encodeURIComponent(slug)}`;
   const body = await readPage(playerUrl, `${WIDEIPTV}/daddy.php?stream=${encodeURIComponent(slug)}`);
-  if (!body) return null;
-
-  // The address, the way the player of that page is given it.
-  const address = body.match(/streamUrl:\s*"((?:\\\/|[^"])+)"/)?.[1];
-  if (!address) return null;
-  const manifestUrl = address.replace(/\\\//g, '/');
-  return manifestUrl.startsWith('http') && manifestUrl.includes('.m3u8') ? manifestUrl : null;
+  return body ? playlistFromPlayerPage(body) : null;
 }

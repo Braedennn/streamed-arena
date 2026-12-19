@@ -243,6 +243,10 @@ export interface MediaChannel {
   failovers: number;
   /** When the channel last moved; prevents overlapping recovery loops. */
   lastFailoverAt: number;
+  /** When the current door last asked for a renewed token. */
+  lastRefreshAttemptAt: number;
+  /** Consecutive non-video segments served by the current door. */
+  invalidMediaCount: number;
 }
 
 const REGISTRY_KEY = '__arena_personal_servers__';
@@ -409,6 +413,8 @@ export function ensureChannel(options: {
     lastRescueAt: 0,
     failovers: 0,
     lastFailoverAt: 0,
+    lastRefreshAttemptAt: 0,
+    invalidMediaCount: 0,
   };
   registry().set(id, channel);
   return channel;
@@ -430,6 +436,17 @@ export function ensureChannel(options: {
  * likes - the player is not watching it yet, and moving the generation for a
  * door nobody reads would cut the stream for nothing.
  */
+/** Token/signature refresh of the same media path is not a new feed generation. */
+function sameMediaAddress(first: string, second: string): boolean {
+  try {
+    const a = new URL(first);
+    const b = new URL(second);
+    return a.origin === b.origin && a.pathname === b.pathname;
+  } catch {
+    return first.split('?')[0] === second.split('?')[0];
+  }
+}
+
 function mergeUpstreams(channel: MediaChannel, upstreams: readonly ChannelUpstream[]): void {
   const current = channel.upstreams[channel.upstreamIndex];
   const known = new Map(channel.upstreams.map((entry) => [entry.serverId, entry]));
@@ -455,11 +472,10 @@ function mergeUpstreams(channel: MediaChannel, upstreams: readonly ChannelUpstre
       // tried any more, but the new one is. STRMfree rotates the signatures
       // in its query on every lookup; that is still the same media at the
       // same path, so refreshing its token must not cut the playing feed.
-      const tokenRefresh =
-        serviceOf(before) === 'strmfree' &&
-        before.manifestUrl.split('?')[0] === next.manifestUrl.split('?')[0];
+      const tokenRefresh = sameMediaAddress(before.manifestUrl, next.manifestUrl);
       if (!tokenRefresh) channel.rejected.delete(next.serverId);
       if (!tokenRefresh && current && current.serverId === next.serverId) moved = true;
+      if (tokenRefresh && current && current.serverId === next.serverId) channel.mediaUri = null;
     }
     merged.push(before ? { ...before, ...next } : next);
   }
@@ -526,6 +542,7 @@ export function newGeneration(channel: MediaChannel): void {
   channel.readingSince = 0;
   channel.lastSegmentAt = 0;
   channel.publishGapAt = 0;
+  channel.invalidMediaCount = 0;
 }
 
 /** True once this channel has fetched media, including before a door change. */
@@ -559,9 +576,7 @@ export function replaceUpstream(
     const before = channel.upstreams[index];
     channel.upstreams[index] = upstream;
     if (before && before.manifestUrl !== upstream.manifestUrl) {
-      const tokenRefresh =
-        serviceOf(before) === 'strmfree' &&
-        before.manifestUrl.split('?')[0] === upstream.manifestUrl.split('?')[0];
+      const tokenRefresh = sameMediaAddress(before.manifestUrl, upstream.manifestUrl);
       if (tokenRefresh) {
         // Renewing the signature does not make another feed. Keep the playing
         // generation and its buffer, but reopen the playlist so a master URL
@@ -773,6 +788,7 @@ export function heldSegments(channel: MediaChannel): HeldSegment[] {
 
 /** Adds a segment to the channel and keeps the order right. */
 export function holdSegment(channel: MediaChannel, segment: HeldSegment): void {
+  channel.invalidMediaCount = 0;
   if (!channel.segments.has(segment.name)) {
     channel.order.push(segment.name);
     channel.order.sort((a, b) => {
@@ -897,15 +913,36 @@ export function publishableWindow(channel: MediaChannel): PublishedSegment[] {
     return [];
   }
 
-  const newest = held[held.length - 1];
+  // A new feed generation is a hard cut: never publish fragments from two
+  // encoding timelines in one live window. Keep the old window until the new
+  // generation has an opening run, then switch the window entirely to it. The
+  // discontinuity-sequence advances cleanly at the playlist edge instead of
+  // asking the decoder to splice a mid-window timeline change.
+  let pool = held;
+  const newestHeld = held[held.length - 1];
+  if (!newestHeld) return [];
+  const newestGeneration = heldGeneration(newestHeld);
+  const generations = new Set(held.map(heldGeneration));
+  if (generations.size > 1) {
+    const latest = held.filter((segment) => heldGeneration(segment) === newestGeneration);
+    const openingRun = longestRun(latest);
+    if (openingRun.length >= INITIAL_PUBLISHED_SEGMENTS) {
+      pool = openingRun;
+    } else {
+      const previous = held.filter((segment) => heldGeneration(segment) !== newestGeneration);
+      if (previous.length > 0) pool = previous;
+    }
+  }
+  const newest = pool[pool.length - 1];
   if (!newest) return [];
+  const bySequence = new Map(pool.map((segment) => [segment.sequence, segment]));
 
   // The run of segments that ends at the newest one: the live edge, with no
   // hole in it. A segment that is missing in the middle ends the run.
   let runStart = newest.sequence;
-  for (let index = held.length - 2; index >= 0; index--) {
-    const segment = held[index];
-    const next = held[index + 1];
+  for (let index = pool.length - 2; index >= 0; index--) {
+    const segment = pool[index];
+    const next = pool[index + 1];
     if (!segment || !next) continue;
     if (segment.sequence !== next.sequence - 1) break;
     runStart = segment.sequence;
@@ -915,18 +952,18 @@ export function publishableWindow(channel: MediaChannel): PublishedSegment[] {
   // by a hole. Selecting that later run merely because it has three segments
   // would throw away media the player has already seen and strand the hole.
   const established = channel.nextPublishSequence > 0
-    ? held.find((segment) => segment.sequence >= channel.publishFloor && channel.publishedAs.has(segment.name))
+    ? pool.find((segment) => segment.sequence >= channel.publishFloor && channel.publishedAs.has(segment.name))
     : undefined;
 
   // The window starts at the established run - or at the newest run when the
   // old one has completely left the cache. Never before the floor: the window
   // only moves forward.
   let start = established?.sequence ?? Math.max(channel.publishFloor, runStart);
-  if (!uniqueBySequence.has(start) || start > newest.sequence) start = runStart;
+  if (!bySequence.has(start) || start > newest.sequence) start = runStart;
 
   const window: HeldSegment[] = [];
-  for (let sequence = start; uniqueBySequence.has(sequence); sequence++) {
-    const segment = uniqueBySequence.get(sequence);
+  for (let sequence = start; bySequence.has(sequence); sequence++) {
+    const segment = bySequence.get(sequence);
     if (!segment) break;
     window.push(segment);
   }
@@ -937,7 +974,7 @@ export function publishableWindow(channel: MediaChannel): PublishedSegment[] {
   // server holds is used instead - the window catches up with the live edge
   // as soon as the missing segment is there.
   if (!established && window.length < INITIAL_PUBLISHED_SEGMENTS) {
-    const longest = longestRun(held);
+    const longest = longestRun(pool);
     if (longest.length > window.length) {
       const longestStart = longest[0]?.sequence ?? start;
       if (longestStart >= channel.publishFloor) {
@@ -956,7 +993,7 @@ export function publishableWindow(channel: MediaChannel): PublishedSegment[] {
   const separated = Boolean(established && (window.at(-1)?.sequence ?? start) < newest.sequence);
   if (separated) {
     if (!channel.publishGapAt) channel.publishGapAt = Date.now();
-    const replacement = held.filter((segment) => segment.sequence >= runStart);
+    const replacement = pool.filter((segment) => segment.sequence >= runStart);
     const windowTail = window.at(-1);
     const newerGeneration = Boolean(
       windowTail &&

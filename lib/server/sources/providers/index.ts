@@ -303,11 +303,17 @@ async function feedsOf(match: ProviderMatch): Promise<ProviderFeedCandidate[]> {
  * the match; otherwise the first provider with a feed brings the match on.
  * The remaining answers are handed over as failover when they arrive.
  */
-export async function providerFeedsFor(
+export interface ProviderFeedSets {
+  /** The first provider(s) that answered, preferred STRMfree first. */
+  readonly first: ProviderFeedCandidate[];
+  /** Every other provider's feeds, resolving when all providers settle. */
+  readonly remaining: Promise<ProviderFeedCandidate[]>;
+}
+
+export async function providerFeedSets(
   matches: readonly ProviderMatch[],
-  onMore?: (feeds: readonly ProviderFeedCandidate[]) => void,
-): Promise<ProviderFeedCandidate[]> {
-  if (matches.length === 0) return [];
+): Promise<ProviderFeedSets> {
+  if (matches.length === 0) return { first: [], remaining: Promise.resolve([]) };
 
   const work = matches.map((match) => feedsOf(match));
   const firstAny = new Promise<ProviderFeedCandidate[]>((resolve) => {
@@ -321,26 +327,22 @@ export async function providerFeedsFor(
     }
   });
 
-  // A match carried by STRMfree waits for that answer rather than letting a
-  // faster scraper make itself primary. The other providers still resolve in
-  // parallel and are added as failover immediately afterwards.
   const preferred = work.filter((_request, index) => matches[index]?.api.id === 'strmfree');
   let firstFeeds: ProviderFeedCandidate[];
   if (preferred.length > 0) {
     const answers = await Promise.all(preferred);
     const feeds = answers.flat();
-    // An empty primary must not hold the match hostage until every slower
-    // backup finishes. The first provider with a real door brings up the
-    // player; the remaining answers still join below as measured failover.
     firstFeeds = feeds.length > 0 ? feeds : await firstAny;
   } else {
     firstFeeds = await firstAny;
   }
 
-  if (onMore) {
-    const seen = new Set(firstFeeds.map((entry) => `${entry.providerId}|${entry.feed.manifestUrl ?? ''}|${entry.feed.playerUrl ?? ''}`));
-    for (const request of work) {
-      void request.then((feeds) => {
+  const seen = new Set(
+    firstFeeds.map((entry) => `${entry.providerId}|${entry.feed.manifestUrl ?? ''}|${entry.feed.playerUrl ?? ''}`),
+  );
+  const remaining = Promise.all(
+    work.map((request) =>
+      request.then((feeds) => {
         const more: ProviderFeedCandidate[] = [];
         for (const entry of feeds) {
           const key = `${entry.providerId}|${entry.feed.manifestUrl ?? ''}|${entry.feed.playerUrl ?? ''}`;
@@ -348,11 +350,25 @@ export async function providerFeedsFor(
           seen.add(key);
           more.push(entry);
         }
-        if (more.length > 0) onMore(more);
-      });
-    }
+        return more;
+      }),
+    ),
+  ).then((groups) => groups.flat());
+
+  return { first: firstFeeds, remaining };
+}
+
+export async function providerFeedsFor(
+  matches: readonly ProviderMatch[],
+  onMore?: (feeds: readonly ProviderFeedCandidate[]) => void,
+): Promise<ProviderFeedCandidate[]> {
+  const { first, remaining } = await providerFeedSets(matches);
+  if (onMore) {
+    void remaining.then((feeds) => {
+      if (feeds.length > 0) onMore(feeds);
+    });
   }
-  return firstFeeds;
+  return first;
 }
 
 export { sameEvent, teamsOfTitle };
@@ -379,6 +395,18 @@ export async function refreshProviderFeed(
 ): Promise<string | null> {
   const api = (await askedProviders()).find((entry) => entry.id === providerId);
   if (!api || !eventId) return null;
+
+  // A provider that can renew one feed directly does so without touching
+  // its whole board. This keeps a token renewal fast even when the board or
+  // other channels are slow to answer.
+  if (api.refreshFeed) {
+    try {
+      const fresh = await api.refreshFeed(eventId, quality, embedUrl, currentUrl);
+      if (fresh) return fresh;
+    } catch {
+      // Fall through to the full event lookup below.
+    }
+  }
 
   let events: ProviderEvent[] = [];
   try {

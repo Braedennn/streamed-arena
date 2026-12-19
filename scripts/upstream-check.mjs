@@ -322,6 +322,7 @@ try {
     '@/lib/server/media/channels': channels,
     '@/lib/server/media/upstream': {
       refreshUpstream: async () => null,
+      tokenExpiryMs: () => null,
       rescueMatch: async () => {
         rescueCalls += 1;
         activeRescues += 1;
@@ -601,6 +602,16 @@ try {
     '@/lib/server/resolver': { resolverForget: async () => {} },
   });
   assert.equal(await mediaUpstream.refreshUpstream(emptyReplacement, emptyReplacement.upstreams[0]), null, 'an unchanged fixed door is not a successful refresh');
+  assert.equal(
+    mediaUpstream.tokenExpiryMs('https://cdn.test/ESPN/index.m3u8?token=RVNQTnxub19jaGVja19pcHwxNzk3NjUwMjgw.signature'),
+    1797650280000,
+    'a signed playlist token reports its expiry timestamp',
+  );
+  assert.equal(
+    mediaUpstream.tokenExpiryMs('https://cdn.test/ESPN/index.m3u8'),
+    null,
+    'a plain playlist address has no token expiry',
+  );
   const refreshChannel = channels.ensureChannel({
     streamKey: 'cancelled-refresh-check',
     slot: 'match',
@@ -619,6 +630,34 @@ try {
   assert.equal(await refreshing, null, 'a cancelled refresh returns no committed door');
   assert.equal(refreshChannel.upstreams[0]?.manifestUrl, oldManifest, 'a late refresh cannot replace the current door');
   assert.equal(refreshChannel.generation, 0, 'a late refresh cannot advance the generation');
+
+  const tokenChannel = channels.ensureChannel({
+    streamKey: 'token-refresh-check',
+    slot: 'match',
+    quality: '720p',
+    upstreams: [{
+      serverId: 'moving-token',
+      manifestUrl: 'https://fresh.test/index.m3u8?token=old',
+      referers: [''],
+      personal: false,
+      fixed: false,
+    }],
+  });
+  const tokenRefreshed = await mediaUpstream.refreshUpstream(tokenChannel, tokenChannel.upstreams[0]);
+  assert.equal(tokenRefreshed?.manifestUrl, 'https://fresh.test/index.m3u8', 'a successful refresh returns the fresh door');
+  assert.equal(tokenChannel.upstreams[0]?.manifestUrl, 'https://fresh.test/index.m3u8', 'a successful refresh updates the current door');
+  assert.equal(tokenChannel.generation, 0, 'a token-only refresh keeps the playing feed generation');
+
+  const movedChannel = channels.ensureChannel({
+    streamKey: 'moved-refresh-check',
+    slot: 'match',
+    quality: '720p',
+    upstreams: [{ serverId: 'moving-path', manifestUrl: oldManifest, referers: [''], personal: false, fixed: false }],
+  });
+  const movedRefreshed = await mediaUpstream.refreshUpstream(movedChannel, movedChannel.upstreams[0]);
+  assert.equal(movedRefreshed?.manifestUrl, 'https://fresh.test/index.m3u8', 'a moved feed is refreshed to its new address');
+  assert.equal(movedChannel.upstreams[0]?.manifestUrl, 'https://fresh.test/index.m3u8', 'a moved feed replaces the old address');
+  assert.equal(movedChannel.generation, 1, 'a different media path advances the feed generation');
 
   const rescueChannel = channels.ensureChannel({
     streamKey: 'cancelled-rescue-check',

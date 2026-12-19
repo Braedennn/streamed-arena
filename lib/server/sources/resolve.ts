@@ -33,7 +33,7 @@ import { probeCandidate, refusedByProbe } from '@/lib/server/direct/probe';
 import { automaticQualityAllowed } from '@/lib/server/media/quality';
 import { isAmericanFootball, isSpanishAudio } from '@/lib/server/media/playlist';
 import { isSpanishLanguage } from '@/lib/server/media/format';
-import { providerFeedsFor, providerMatchById, providerMatchesForMatch } from '@/lib/server/sources/providers';
+import { providerFeedSets, providerMatchById, providerMatchesForMatch } from '@/lib/server/sources/providers';
 import { preferNamedBroadcasts } from '@/lib/server/sources/broadcast';
 import { isEmbedPage } from '@/lib/server/sources/providers/embed';
 import { teamsOfTitle } from '@/lib/server/sources/providers/names';
@@ -337,23 +337,6 @@ function providerCandidatesOf(
   }
 
   return candidates;
-}
-
-/**
- * The candidates of the provider APIs, before they are measured.
- *
- * The provider that answers first brings the match on; the ones that answer
- * later are handed over when they do, and they are measured in the
- * background.
- */
-async function providerCandidates(
-  matches: readonly ProviderMatch[],
-  networks: readonly string[],
-  onMore?: (feeds: readonly ProviderFeedCandidate[]) => void,
-): Promise<SourceCandidate[]> {
-  if (matches.length === 0) return [];
-  const feeds = await providerFeedsFor(matches, onMore);
-  return providerCandidatesOf(feeds, networks);
 }
 
 /** The candidates of every source, before they are measured. */
@@ -908,22 +891,36 @@ async function buildNativeMatchSources(
     const backups = Promise.all([directBackup, freeBackup]).then(() => undefined);
 
     const matches = await providerMatchesForMatch(streamKey, providerName, teams);
+    const networks = game?.networks ?? [];
     // STRMfree is preferred when it carries the match. The other providers
-    // resolve in parallel and are added as failover when they answer.
-    const providerFeeds = await providerCandidates(matches, game?.networks ?? [], (more) => {
-      void addLaterFeeds(streamKey, store, more, game?.networks ?? [], americanFootball);
-    });
+    // resolve in parallel; if the preferred answer has no playable door (for
+    // example, a Spanish-only StreamFree feed), wait for those backups instead
+    // of returning an empty "unknown" pool while they are still warming.
+    const { first, remaining } = await providerFeedSets(matches);
+    const firstCandidates = providerCandidatesOf(first, networks);
+    const firstMeasured = firstCandidates.length > 0
+      ? await measure(firstCandidates, onMeasured, undefined, { rejectSpanishAudio: americanFootball })
+      : [];
+    appendSources(resolved, firstMeasured);
+    const firstPlayable = firstMeasured.some((source) => !source.unmeasured);
     trace(
       `${streamKey}: strict=${strict} provider=${providerName || '(none)'} matches=${
         matches.length
-      } [${matches.map((match) => match.api.id).join(',')}] candidates=${providerFeeds.length}`,
+      } [${matches.map((match) => match.api.id).join(',')}] candidates=${firstCandidates.length} playable=${firstPlayable}`,
     );
-    if (providerFeeds.length > 0) {
-      // Every feed the providers publish is measured or kept - none of them
-      // is thrown away before it has had its chance to answer.
-      appendSources(resolved, await measure(providerFeeds, onMeasured, undefined, {
-        rejectSpanishAudio: americanFootball,
-      }));
+    if (firstPlayable) {
+      void remaining.then((rest) => {
+        if (rest.length === 0) return;
+        void addLaterFeeds(streamKey, store, rest, networks, americanFootball);
+      });
+    } else {
+      const rest = await remaining;
+      if (rest.length > 0) {
+        const restCandidates = providerCandidatesOf(rest, networks);
+        appendSources(resolved, await measure(restCandidates, onMeasured, undefined, {
+          rejectSpanishAudio: americanFootball,
+        }));
+      }
     }
 
     // Direct carriers and free channels are failover. A playable STRMfree

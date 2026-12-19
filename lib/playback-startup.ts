@@ -26,7 +26,7 @@ export function startupBufferSeconds(
 /** Monitor the media clock: successful playlist reloads alone don't mean playback. */
 export function watchPlayback(
   video: HTMLVideoElement,
-  onTimeout: (message: string) => void,
+  onTimeout: (message: string) => boolean | void,
   pausedByViewer: () => boolean,
 ) {
   let playing = false;
@@ -45,8 +45,13 @@ export function watchPlayback(
       deadline = now + 15_000;
     }
     if (now < deadline) return;
-    stop();
-    onTimeout(playing ? 'The feed stopped responding' : 'The feed did not start');
+    const keepMonitoring = onTimeout(playing ? 'The feed stopped responding' : 'The feed did not start');
+    if (!keepMonitoring) {
+      stop();
+      return;
+    }
+    position = video.currentTime;
+    deadline = now + 15_000;
   }, 500);
   function stop() {
     window.clearInterval(timer);

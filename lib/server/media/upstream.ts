@@ -63,6 +63,34 @@ function qualityAllowed(upstream: ChannelUpstream): boolean {
   return upstream.personal || serviceOf(upstream) === 'ak47live' || automaticQualityAllowed(upstream.quality);
 }
 
+/**
+ * Reads the expiry carried by a signed playlist token.
+ *
+ * The mirror-player tokens carry a base64 payload shaped like
+ * "channel|policy|unix-seconds". Only tokens that actually name a future
+ * timestamp are considered, so ordinary query strings never trigger a
+ * proactive renewal.
+ */
+export function tokenExpiryMs(manifestUrl: string): number | null {
+  try {
+    const token = new URL(manifestUrl).searchParams.get('token');
+    if (!token) return null;
+    const payload = token.split('.')[0] ?? '';
+    if (!payload) return null;
+    const decoded = Buffer.from(payload.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+    for (const part of decoded.split(/[|,:]/).reverse()) {
+      const trimmed = part.trim();
+      if (!/^\d{10,13}$/.test(trimmed)) continue;
+      const value = Number(trimmed);
+      if (!Number.isFinite(value)) continue;
+      return value < 1e12 ? value * 1000 : value;
+    }
+  } catch {
+    // A malformed address is simply not a token we can renew early.
+  }
+  return null;
+}
+
 function referersFor(manifestUrl: string): string[] {
   try {
     return providerReferers(new URL(manifestUrl).hostname);
@@ -317,9 +345,11 @@ export async function refreshUpstream(
   // and prevent the channel from trying its other doors.
   if (current.fixed) return null;
 
+  channel.lastRefreshAttemptAt = Date.now();
   const commit = (refreshed: ChannelUpstream): ChannelUpstream | null => {
     if (!shouldCommit()) return null;
-    return commit(refreshed);
+    replaceUpstream(channel, current.serverId, refreshed);
+    return refreshed;
   };
 
   if (current.personal) {
@@ -484,6 +514,26 @@ export async function rescueMatch(
   const now = Date.now();
   if (now - channel.lastRescueAt < RESCUE_INTERVAL_MS) return null;
   channel.lastRescueAt = now;
+
+  // Most feed failures are an expired or rotated provider token rather than
+  // a dead source. Renew the rejected provider doors directly before doing a
+  // full provider/probe lookup; this restores the fresh feed in under a
+  // second instead of making the player wait through the whole resolver.
+  for (const door of channel.upstreams) {
+    if (!channel.rejected.has(door.serverId)) continue;
+    if (!door.provider || door.fixed) continue;
+    if (!shouldCommit()) return null;
+    const refreshed = await refreshUpstream(channel, door, shouldCommit);
+    if (refreshed?.manifestUrl) {
+      channel.rejected.delete(door.serverId);
+      const index = channel.upstreams.findIndex((entry) => entry.serverId === door.serverId);
+      channel.upstreamIndex = index >= 0 ? index : 0;
+      newGeneration(channel);
+      channel.failovers += 1;
+      channel.lastFailoverAt = Date.now();
+      return refreshed;
+    }
+  }
 
   // The answer that is cached is the answer that was found when the feeds
   // were alive. The match is looked up from scratch.

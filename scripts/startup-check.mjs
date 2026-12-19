@@ -352,7 +352,13 @@ assert.equal(parsed[0].source.userAgent, 'PlaylistAgent/2.0');
     '@/lib/server/direct/resolve': { resolveDirectSources: async () => ({ sources: [] }) },
     '@/lib/server/direct/probe': { probeCandidate: async () => ({ ok: false }), refusedByProbe: () => false },
     '@/lib/server/media/quality': { automaticQualityAllowed: () => true },
+    '@/lib/server/media/playlist': {
+      isAmericanFootball: () => false,
+      isSpanishAudio: () => false,
+    },
+    '@/lib/server/media/format': { isSpanishLanguage: () => false },
     '@/lib/server/sources/providers': {
+      providerFeedSets: async () => ({ first: [], remaining: Promise.resolve([]) }),
       providerFeedsFor: async () => [],
       providerMatchById: async () => null,
       providerMatchesForMatch: async () => [],
@@ -417,19 +423,22 @@ assert.equal(parsed[0].source.userAgent, 'PlaylistAgent/2.0');
     teams: ['Alpha United', 'Beta City'],
   };
   mocks['@/lib/server/sources/providers'].providerMatchesForMatch = async () => [{ api: { id: 'ppv' }, event: coldEvent }];
-  mocks['@/lib/server/sources/providers'].providerFeedsFor = async () => [{
-    providerId: 'ppv',
-    providerLabel: 'PPV',
-    event: coldEvent,
-    feed: {
-      eventId: coldEvent.id,
-      quality: '1080p',
-      title: coldEvent.title,
-      manifestUrl: null,
-      playerUrl: 'https://taifood-blog.asia/embed/cold-football',
-      referers: [],
-    },
-  }];
+  mocks['@/lib/server/sources/providers'].providerFeedSets = async () => ({
+    first: [{
+      providerId: 'ppv',
+      providerLabel: 'PPV',
+      event: coldEvent,
+      feed: {
+        eventId: coldEvent.id,
+        quality: '1080p',
+        title: coldEvent.title,
+        manifestUrl: null,
+        playerUrl: 'https://taifood-blog.asia/embed/cold-football',
+        referers: [],
+      },
+    }],
+    remaining: Promise.resolve([]),
+  });
   mocks['@/lib/server/sources/providers/embed'].isEmbedPage = () => true;
   mocks['@/lib/server/sources/selection'].selectStartupSources = async (options) => {
     await options.native(() => undefined);

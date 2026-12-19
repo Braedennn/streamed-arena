@@ -14,7 +14,11 @@
 
 import { mirrorEventChannels, mirrorEvents, type MirrorEvent } from '@/lib/server/mirror/schedule';
 import { mirrorChannelPage, mirrorManifestUrl } from '@/lib/server/mirror/edge';
-import { wideIptvManifestUrl, wideIptvPlayer } from '@/lib/server/mirror/wideiptv';
+import {
+  wideIptvManifestFromPlayer,
+  wideIptvManifestUrl,
+  wideIptvPlayer,
+} from '@/lib/server/mirror/wideiptv';
 import { teamsOfTitle } from './names';
 import type { ProviderApi, ProviderEvent, ProviderFeed } from './types';
 
@@ -80,6 +84,20 @@ function eventOf(entry: MirrorEvent, nowSeconds: number): ProviderEvent {
   };
 }
 
+async function withTimeout<T>(promise: Promise<T | null>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise.catch(() => null),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export const daddyliveApi: ProviderApi = {
   id: 'daddylive',
   label: 'DaddyLive',
@@ -105,18 +123,13 @@ export const daddyliveApi: ProviderApi = {
     // moment the edge answers.
     const feeds = await Promise.all(
       channels.slice(0, 12).map(async (channel) => {
-        // The two independent page lookups share the wait rather than adding
-        // their timeouts one after another.
-        const [embed, player] = await Promise.all([
-          mirrorManifestUrl(channel.id).catch(() => null),
-          wideIptvPlayer(channel.id).catch(() => null),
-        ]);
-        // The same channel behind a second door: the mirror's own player
-        // pages hand the playlist out from a machine of their own, and a
-        // channel whose edge is refusing the app is not a channel that is
-        // gone. Both doors are offered: the probe plays what answers and the
-        // rest stay behind it.
-        const wide = player ? await wideIptvManifestUrl(channel.id).catch(() => null) : null;
+        // Both doors resolve independently. The mirror edge can hang on a
+        // cold request, so give it a short grace period while the second door
+        // starts immediately instead of waiting behind it.
+        const embedTask = withTimeout(mirrorManifestUrl(channel.id), 4_500);
+        const playerTask = wideIptvPlayer(channel.id).catch(() => null);
+        const wideTask = wideIptvManifestUrl(channel.id).catch(() => null);
+        const [embed, player, wide] = await Promise.all([embedTask, playerTask, wideTask]);
 
         const doors: ProviderFeed[] = [
           {
@@ -144,5 +157,22 @@ export const daddyliveApi: ProviderApi = {
       }),
     );
     return feeds.flat();
+  },
+
+  async refreshFeed(_eventId, _quality, embedUrl, currentUrl): Promise<string | null> {
+    // The mirror-player door mints its token on a single player page read.
+    if (embedUrl && /wideiptv\.top/i.test(embedUrl)) {
+      const fresh = await withTimeout(wideIptvManifestFromPlayer(embedUrl), 6_000);
+      if (fresh) return fresh;
+    }
+    // The embed door is refreshed by its channel id from the embed page.
+    const channelId =
+      embedUrl?.match(/[?&]id=([^&#]+)/i)?.[1] ??
+      currentUrl?.match(/premium(\d+)/i)?.[1];
+    if (channelId) {
+      const fresh = await withTimeout(mirrorManifestUrl(channelId), 4_000);
+      if (fresh) return fresh;
+    }
+    return null;
   },
 };

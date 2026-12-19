@@ -69,4 +69,15 @@ export interface ProviderApi {
   events(): Promise<ProviderEvent[]>;
   /** The feeds of one event. */
   feeds(event: ProviderEvent): Promise<ProviderFeed[]>;
+  /**
+   * Renews one already-known feed without enumerating the whole provider
+   * board. Providers whose feeds carry short-lived tokens implement this so
+   * an expiring token never needs a full re-resolution or a failover.
+   */
+  refreshFeed?(
+    eventId: string,
+    quality: string,
+    embedUrl?: string,
+    currentUrl?: string,
+  ): Promise<string | null>;
 }

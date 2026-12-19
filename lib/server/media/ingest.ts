@@ -55,7 +55,7 @@ import {
   type ChannelUpstream,
   type MediaChannel,
 } from '@/lib/server/media/channels';
-import { refreshUpstream, rescueMatch, rotateUpstream } from '@/lib/server/media/upstream';
+import { refreshUpstream, rescueMatch, rotateUpstream, tokenExpiryMs } from '@/lib/server/media/upstream';
 import { watcherCount } from '@/lib/server/media/watchers';
 import {
   isSpanishLanguage,
@@ -250,6 +250,18 @@ async function fetchSegment(
         segment,
         `the segment is not media (${media.subarray(0, 8).toString('hex')})`,
       );
+      // A placeholder image from the CDN is not a slow feed: it will never
+      // become the match. Two in a row is enough to leave this door instead
+      // of waiting out a full stall window.
+      if (upstream?.serverId && currentUpstream(channel)?.serverId === upstream.serverId) {
+        channel.invalidMediaCount += 1;
+        if (channel.invalidMediaCount >= 2) {
+          channel.invalidMediaCount = 0;
+          channel.rejected.add(upstream.serverId);
+          channel.lastError = 'the feed is not video';
+          if (!rotateUpstream(channel, true)) channel.state = 'warming';
+        }
+      }
       return null;
     }
     if (!channel.slot.endsWith('-audio') && isAmericanFootball(channel.streamKey)) {
@@ -618,6 +630,24 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
   const generation = channel.generation;
   const serverId = upstream.serverId;
 
+  // Signed provider playlists expire after a few minutes. Renew shortly before
+  // the token dies so the next manifest read never turns into a 403 and a
+  // stall. A token-only refresh keeps the feed generation and its buffer.
+  const expiry = tokenExpiryMs(upstream.manifestUrl);
+  if (
+    expiry !== null &&
+    expiry - Date.now() <= 90_000 &&
+    Date.now() - channel.lastRefreshAttemptAt >= 15_000
+  ) {
+    const refreshed = await refreshUpstream(
+      channel,
+      upstream,
+      () => readingCurrent(channel, serverId, generation, downloads),
+    );
+    if (!readingCurrent(channel, serverId, generation, downloads)) return;
+    if (refreshed?.manifestUrl) upstream = refreshed;
+  }
+
   const started = Date.now();
   // The channel follows the feed it is reading: the name and the quality in
   // the server list move with it when the app moves to another door.
@@ -670,10 +700,10 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
         channel.failures = 0;
       } else {
         if (!readingCurrent(channel, serverId, generation, downloads)) return;
-        if (!rotateUpstream(channel)) {
-          // A cooldown leaves the current door in place. Only a channel with
-          // no usable door is warming; a throttled recovery must not make a
-          // playing channel look as though it has started over.
+        // The door already had its retries and its renewal attempt failed:
+        // move on now rather than sitting behind a cooldown while the
+        // player's buffer drains.
+        if (!rotateUpstream(channel, true)) {
           if (!currentUpstream(channel)) channel.state = 'warming';
         } else {
           channel.failures = 0;
@@ -946,7 +976,7 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
   if (since > 0 && Date.now() - since > stallMs) {
     debugManifest(channel, 'the feed brought nothing new - moving to the next one');
     channel.lastError = 'the feed stopped';
-    if (rotateUpstream(channel)) {
+    if (rotateUpstream(channel, true)) {
       channel.failures = 0;
     } else if (!currentUpstream(channel)) {
       // Nothing left to try: the match is looked up again on the next cycle.

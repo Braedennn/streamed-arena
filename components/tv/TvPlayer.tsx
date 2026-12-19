@@ -37,6 +37,7 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
   const userPausedRef = React.useRef(false);
   const startupBufferRef = React.useRef(START_BUFFER_SECONDS);
   const playWhenBufferedRef = React.useRef<() => void>(() => undefined);
+  const stallRetriesRef = React.useRef(0);
 
   React.useEffect(() => {
     onErrorRef.current = onError;
@@ -93,6 +94,7 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
     setError(null);
     hasPlayedRef.current = false;
     userPausedRef.current = false;
+    stallRetriesRef.current = 0;
     startupBufferRef.current = START_BUFFER_SECONDS;
 
     const fail = (message: string) => {
@@ -105,11 +107,33 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
       setError(message);
     };
     const stopWatching = watchPlayback(video, (message) => {
-      if (cancelled) return;
-      if (retriedRef.current) return fail(message);
-      retriedRef.current = true;
-      if (!failureReported) onErrorRef.current?.(message);
-      setStartupAttempt((attempt) => attempt + 1);
+      if (cancelled) return false;
+      if (!hasPlayedRef.current) {
+        if (retriedRef.current) {
+          fail(message);
+          return false;
+        }
+        retriedRef.current = true;
+        if (!failureReported) onErrorRef.current?.(message);
+        setStartupAttempt((attempt) => attempt + 1);
+        return false;
+      }
+      // A live stall is a recovery, not a reason to destroy and remount the
+      // player. Reload the HLS stream in place once; only give up after a full
+      // second stall window so a failing feed cannot restart forever.
+      stallRetriesRef.current += 1;
+      onErrorRef.current?.(message);
+      if (stallRetriesRef.current <= 1) {
+        try {
+          hls?.startLoad();
+        } catch {
+          // startLoad is best-effort; the player keeps monitoring the clock.
+        }
+        setStatus((value) => (value === 'error' ? value : 'loading'));
+        return true;
+      }
+      fail(message);
+      return false;
     }, () => userPausedRef.current);
 
     const play = () => {
@@ -296,6 +320,7 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
     hasPlayedRef.current = true;
     userPausedRef.current = false;
     retriedRef.current = false;
+    stallRetriesRef.current = 0;
     setError(null);
     setStatus('playing');
     onPlayingRef.current?.();

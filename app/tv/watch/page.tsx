@@ -121,16 +121,16 @@ function TvWatchInner() {
   const { games } = useTvBoard();
   const now = useTvNow(1);
   const [session] = React.useState(watchSession);
-  const recoveryRef = React.useRef({ pending: false, lastAt: 0 });
   const lastGoodRef = React.useRef<ServerCandidate | null>(null);
   const readyIdsRef = React.useRef(new Set<string>());
+  const [resolveSlow, setResolveSlow] = React.useState(false);
 
   const boardRow = games.find((game) => game.streamKey === key) ?? null;
 
   React.useEffect(() => {
     lastGoodRef.current = null;
     readyIdsRef.current.clear();
-    recoveryRef.current = { pending: false, lastAt: 0 };
+    setResolveSlow(false);
   }, [key]);
 
   React.useEffect(() => {
@@ -186,28 +186,24 @@ function TvWatchInner() {
     return () => window.clearTimeout(timer);
   }, [key, hasMedia, pool.state, pool.refresh]);
 
-  const retry = React.useCallback(() => {
-    const channelId = shown?.channelId;
-    if (!channelId) {
-      pool.refresh();
+  // Provider fallback can take a few seconds (for example when the primary
+  // feed is rejected for language and another provider is still warming).
+  // Do not flash "could not resolve" during that normal warm-up window.
+  React.useEffect(() => {
+    if (!key || hasMedia || pool.state === 'refused') {
+      setResolveSlow(false);
       return;
     }
+    const timer = window.setTimeout(() => setResolveSlow(true), 25_000);
+    return () => window.clearTimeout(timer);
+  }, [key, hasMedia, pool.state, shown?.id]);
 
-    const recovery = recoveryRef.current;
-    const now = Date.now();
-    if (recovery.pending || now - recovery.lastAt < FAILOVER_COOLDOWN_MS) return;
-    recovery.pending = true;
-    recovery.lastAt = now;
-
-    // The local playlist and the HLS instance stay alive. Only the upstream
-    // behind that playlist changes; resolving the whole pool again would do
-    // unnecessary work and could move an otherwise healthy playing door.
-    void fetch(`/api/media/status?channel=${encodeURIComponent(channelId)}&drop=current`, { method: 'POST' })
-      .catch(() => undefined)
-      .finally(() => {
-        recovery.pending = false;
-      });
-  }, [pool.refresh, shown?.channelId]);
+  const retry = React.useCallback(() => {
+    // Let the server decide whether the upstream is actually dead. Dropping
+    // the current door from the player caused healthy feeds to be rotated
+    // away and the player to restart in a loop.
+    pool.refresh();
+  }, [pool.refresh]);
 
   if (!key) {
     return <WatchMessage title="Match not found" message="This watch link is missing its match" error onRetry={undefined} />;
@@ -215,7 +211,7 @@ function TvWatchInner() {
   if (!shown && pool.state === 'refused') {
     return <WatchMessage title={title || 'Coverage unavailable'} message="This match is not carried by the TV scrapers" error />;
   }
-  if (!shown && (pool.isError || (!pool.isLoading && pool.state === 'unknown' && !isUpcoming))) {
+  if (!shown && (pool.isError || (resolveSlow && pool.state === 'unknown' && !isUpcoming))) {
     return <WatchMessage title={title || 'Could not find the match'} message="The local server could not resolve a feed" error onRetry={retry} />;
   }
   if (!shown || !url) {
