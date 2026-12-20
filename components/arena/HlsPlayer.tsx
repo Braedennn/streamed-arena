@@ -177,7 +177,7 @@ export function HlsPlayer({ src, onError, onPlaying, fixture }: HlsPlayerProps) 
           maxBufferLength: 90,
           maxMaxBufferLength: 240,
           startPosition: -1,
-          liveSyncDuration: 15,
+          liveSyncDuration: 45,
           liveSyncOnStallIncrease: 0,
           maxLiveSyncPlaybackRate: 1,
           // There is deliberately no liveMaxLatencyDuration here. A limit

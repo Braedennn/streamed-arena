@@ -436,15 +436,30 @@ export function ensureChannel(options: {
  * likes - the player is not watching it yet, and moving the generation for a
  * door nobody reads would cut the stream for nothing.
  */
+/**
+ * The stable media identity of an address. Query tokens and browser-door
+ * path tokens (`/secure/<token>/<start>/<end>/<channel>/...`) change on every
+ * renewal but name the same feed and timeline.
+ */
+function mediaAddressIdentity(raw: string): string {
+  try {
+    const url = new URL(raw);
+    const secure = '/secure/';
+    if (url.pathname.startsWith(secure)) {
+      const parts = url.pathname.slice(secure.length).split('/');
+      if (parts.length > 4) {
+        return `${url.origin}${secure}${parts.slice(4).join('/')}`;
+      }
+    }
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return (raw.split('?')[0] ?? raw).replace(/\/secure\/[^/]+\/[^/]+\/[^/]+\//, '/secure/');
+  }
+}
+
 /** Token/signature refresh of the same media path is not a new feed generation. */
 function sameMediaAddress(first: string, second: string): boolean {
-  try {
-    const a = new URL(first);
-    const b = new URL(second);
-    return a.origin === b.origin && a.pathname === b.pathname;
-  } catch {
-    return first.split('?')[0] === second.split('?')[0];
-  }
+  return mediaAddressIdentity(first) === mediaAddressIdentity(second);
 }
 
 function mergeUpstreams(channel: MediaChannel, upstreams: readonly ChannelUpstream[]): void {

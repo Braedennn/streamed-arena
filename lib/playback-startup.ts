@@ -1,4 +1,6 @@
 export const START_BUFFER_SECONDS = 5;
+/** How far behind the live edge a healthy stream plays when the window allows. */
+export const LIVE_DELAY_SECONDS = 45;
 
 /** A cold player starts with the window that exists, not the one it wants later. */
 export function liveSyncSeconds(
@@ -7,10 +9,15 @@ export function liveSyncSeconds(
   startupMaximumSeconds = START_BUFFER_SECONDS,
 ): number {
   if (!Number.isFinite(windowSeconds) || windowSeconds <= 0) return targetDuration * 3;
-  // HLS measures delay backwards from the edge. Leave room for at least
-  // one more fragment beyond the opening buffer, including timestamp drift.
+  // HLS measures delay backwards from the edge. Start far enough behind the
+  // broadcast that short upstream stalls are absorbed by the local buffer.
+  // On a cold window use the whole available window rather than starting on
+  // the edge; as the window grows the delay reaches LIVE_DELAY_SECONDS.
   const opening = startupBufferSeconds(windowSeconds, targetDuration, startupMaximumSeconds);
-  return Math.min(windowSeconds, Math.max(opening + targetDuration, 3 * targetDuration, 15));
+  return Math.min(
+    windowSeconds,
+    Math.max(LIVE_DELAY_SECONDS, opening + targetDuration, 3 * targetDuration),
+  );
 }
 
 /** Start after one or two fragments while prefetch fills the remaining reserve. */

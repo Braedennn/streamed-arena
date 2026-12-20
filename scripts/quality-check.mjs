@@ -272,8 +272,8 @@ assert.equal(sticky.generation, promotedGeneration + 1, 'rank changes do not cut
 assert.equal(currentUpstream(sticky)?.serverId, 'strmfree-cdn', 'the playing door is sticky');
 
 assert.equal(INITIAL_PUBLISHED_SEGMENTS, 3, 'the initial publication threshold defaults to three');
-assert.equal(liveSyncSeconds(12, 4), 12, 'a cold window starts three fragments behind the edge');
-assert.equal(liveSyncSeconds(160, 4), 15, 'a deep cache does not add a minute of live delay');
+assert.equal(liveSyncSeconds(12, 4), 12, 'a cold window starts as far behind the edge as it can');
+assert.equal(liveSyncSeconds(160, 4), 45, 'a deep cache starts forty-five seconds behind the live edge');
 for (const duration of [0.5, 1, 2, 4, 6, 10]) {
   for (const count of [3, 4, 8, 40]) {
     const window = duration * count;

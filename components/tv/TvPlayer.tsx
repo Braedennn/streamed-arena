@@ -222,7 +222,7 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
           // playing there is no maximum-latency seek, playback-rate catch-up,
           // or stall-based target movement: the chosen delay simply stays put.
           startPosition: -1,
-          liveSyncDuration: 15,
+          liveSyncDuration: 45,
           liveSyncOnStallIncrease: 0,
           maxLiveSyncPlaybackRate: 1,
           startFragPrefetch: true,
