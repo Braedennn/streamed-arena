@@ -59,7 +59,7 @@ const MAX_PROBES = 12;
  * kept as doors all the same, and the server reads them when the doors in
  * front of them are done.
  */
-const PROBE_DEADLINE_MS = 5_000;
+const PROBE_DEADLINE_MS = 8_000;
 
 /**
  * The score of a feed that has not answered yet.

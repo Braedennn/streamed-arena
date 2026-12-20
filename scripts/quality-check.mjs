@@ -12,7 +12,7 @@ import {
   qualityOf,
   rankedVariants,
 } from '../lib/server/media/playlist.ts';
-import { isSpanishLanguage, mpegTsAudioLanguages } from '../lib/server/media/format.ts';
+import { isSpanishLanguage, mpegTsAudioLanguages, mpegTsTimelineIssue } from '../lib/server/media/format.ts';
 import {
   currentUpstream,
   doorRank,
@@ -152,6 +152,49 @@ assert.deepEqual(
   mpegTsAudioLanguages(Buffer.concat([makePatPacket(), makePmtPacket()])),
   ['es'],
   'Spanish language descriptor is detected in muxed American football TS media',
+);
+
+const makePesPacket = (pid, streamId, pts) => {
+  const p = Buffer.alloc(188, 0xff);
+  p[0] = 0x47;
+  p[1] = 0x40 | ((pid >> 8) & 0x1f);
+  p[2] = pid & 0xff;
+  p[3] = 0x10;
+  p[4] = 0; p[5] = 0; p[6] = 1; p[7] = streamId; p[8] = 0; p[9] = 0;
+  p[10] = 0x80; p[11] = 0x80; p[12] = 0x05;
+  p[13] = 0x21 | (Math.floor(pts / 2 ** 29) & 0x0e);
+  p[14] = Math.floor(pts / 2 ** 22) & 0xff;
+  p[15] = 0x01 | ((Math.floor(pts / 2 ** 15) * 2) & 0xfe);
+  p[16] = Math.floor(pts / 2 ** 7) & 0xff;
+  p[17] = 0x01 | ((pts % 128) * 2);
+  return p;
+};
+const timelineTs = (videoPts, audioPts) => Buffer.concat([
+  makePatPacket(),
+  makePmtPacket(),
+  makePesPacket(0x100, 0xe0, videoPts),
+  ...(audioPts === null ? [] : [makePesPacket(0x101, 0xc0, audioPts)]),
+]);
+
+assert.equal(
+  mpegTsTimelineIssue(timelineTs(10 * 90_000, 10 * 90_000 + 3_600)),
+  null,
+  'aligned audio and video clocks pass the transport stream check',
+);
+assert.equal(
+  mpegTsTimelineIssue(timelineTs(10 * 90_000, 30 * 90_000)),
+  'the feed audio and video timelines do not match',
+  'split audio and video clocks are refused before buffering forever',
+);
+assert.equal(
+  mpegTsTimelineIssue(timelineTs(10 * 90_000, null)),
+  'the feed has no audio',
+  'a declared audio track with no audio packets is refused',
+);
+assert.equal(
+  mpegTsTimelineIssue(timelineTs(2 ** 33 - 2 * 90_000, 1 * 90_000)),
+  null,
+  'a clock rolling over the 33-bit boundary still passes when aligned',
 );
 assert.equal(isSpanishLanguage('es-'), true);
 assert.equal(isSpanishLanguage('eng'), false);

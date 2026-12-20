@@ -178,6 +178,149 @@ export function primaryAudioLanguage(body: Buffer): string | null {
   return mpegTsAudioLanguages(unwrapMedia(body))[0] ?? null;
 }
 
+const VIDEO_STREAM_TYPES = new Set([0x01, 0x02, 0x10, 0x1b, 0x24, 0xea]);
+const AUDIO_STREAM_TYPES = new Set([0x03, 0x04, 0x0f, 0x11, 0x1c, 0x81, 0x87]);
+const MPEG_TS_PTS_PERIOD = 2 ** 33;
+const MAX_AV_TIMELINE_OFFSET = 10 * 90_000;
+
+function pesPts(payload: Buffer): number | null {
+  if (payload.length < 14) return null;
+  if (payload[0] !== 0 || payload[1] !== 0 || payload[2] !== 1) return null;
+  if ((payload[7]! & 0x80) === 0) return null;
+  return (
+    (payload[9]! & 0x0e) * 536870912 +
+    payload[10]! * 4194304 +
+    (payload[11]! & 0xfe) * 16384 +
+    payload[12]! * 128 +
+    (payload[13]! & 0xfe) / 2
+  );
+}
+
+/**
+ * Why an MPEG-TS segment cannot play as a normal audio/video feed, if it cannot.
+ *
+ * Some providers re-mux a match with audio and video on unrelated 33-bit
+ * clocks, or with the audio packets delayed behind most of a segment. Both
+ * look like valid transport streams to a byte sniff and to the player, which
+ * then buffers forever without decoding a frame. The first PES timestamp of
+ * each track is enough to spot the broken clock relationship. Non-TS media
+ * (fMP4) is left to the caller's codec checks.
+ */
+export function mpegTsTimelineIssue(raw: Buffer): string | null {
+  const body = unwrapMedia(raw);
+  if (body.length < 188 || body[0] !== 0x47) return null;
+  const pmtPids = new Set<number>();
+  const trackKinds = new Map<number, 'video' | 'audio'>();
+  const firstPts = new Map<'video' | 'audio', number>();
+  let declaresVideo = false;
+  let declaresAudio = false;
+  const pending = new Map<number, { data: Buffer; total: number }>();
+
+  const handleProgramMap = (section: Buffer) => {
+    if (section.length < 16) return;
+    const sectionLength = ((section[1]! & 0x0f) << 8) | section[2]!;
+    const end = Math.min(section.length, 3 + sectionLength - 4);
+    const programInfoLength = ((section[10]! & 0x0f) << 8) | section[11]!;
+    let index = 12 + programInfoLength;
+    while (index + 5 <= end) {
+      const streamType = section[index]!;
+      const pid = ((section[index + 1]! & 0x1f) << 8) | section[index + 2]!;
+      const infoLength = ((section[index + 3]! & 0x0f) << 8) | section[index + 4]!;
+      if (VIDEO_STREAM_TYPES.has(streamType)) {
+        declaresVideo = true;
+        trackKinds.set(pid, 'video');
+      } else if (AUDIO_STREAM_TYPES.has(streamType)) {
+        declaresAudio = true;
+        trackKinds.set(pid, 'audio');
+      }
+      index += 5 + infoLength;
+    }
+  };
+
+  const handleSection = (pid: number, section: Buffer) => {
+    if (section.length < 3) return;
+    const sectionLength = ((section[1]! & 0x0f) << 8) | section[2]!;
+    const total = 3 + sectionLength;
+    if (total > section.length) return;
+    if (pid === 0) {
+      if (section.length < 12) return;
+      const end = Math.min(section.length, total - 4);
+      for (let index = 8; index + 4 <= end; index += 4) {
+        const program = (section[index]! << 8) | section[index + 1]!;
+        const mapPid = ((section[index + 2]! & 0x1f) << 8) | section[index + 3]!;
+        if (program !== 0) pmtPids.add(mapPid);
+      }
+      return;
+    }
+    if (!pmtPids.has(pid)) return;
+    handleProgramMap(section.subarray(0, total));
+  };
+
+  for (let offset = 0; offset + 188 <= body.length; offset += 188) {
+    if (body[offset] !== 0x47) continue;
+    const pusi = (body[offset + 1]! & 0x40) !== 0;
+    const pid = ((body[offset + 1]! & 0x1f) << 8) | body[offset + 2]!;
+    const adaptation = (body[offset + 3]! >> 4) & 0x03;
+    let start = offset + 4;
+    if (adaptation === 2 || adaptation === 3) {
+      if (start >= offset + 188) continue;
+      start += 1 + body[start]!;
+    }
+    if (start >= offset + 188) continue;
+    const payload = body.subarray(start, offset + 188);
+    if (!pusi) {
+      if (pid === 0 || pmtPids.has(pid)) {
+        const partial = pending.get(pid);
+        if (partial) {
+          const needed = partial.total - partial.data.length;
+          partial.data = Buffer.concat([partial.data, payload.subarray(0, Math.max(0, needed))]);
+          if (partial.data.length >= partial.total) {
+            handleSection(pid, partial.data);
+            pending.delete(pid);
+          }
+        }
+      }
+      continue;
+    }
+    if (trackKinds.has(pid)) {
+      const kind = trackKinds.get(pid)!;
+      if (!firstPts.has(kind)) {
+        const pts = pesPts(payload);
+        if (pts !== null) firstPts.set(kind, pts);
+      }
+      continue;
+    }
+    if (pid !== 0 && !pmtPids.has(pid)) continue;
+    if (payload.length < 1) continue;
+    const pointer = payload[0]!;
+    const sectionStart = 1 + pointer;
+    if (sectionStart >= payload.length) continue;
+    const sectionPayload = payload.subarray(sectionStart);
+    if (sectionPayload.length < 3) continue;
+    const sectionLength = ((sectionPayload[1]! & 0x0f) << 8) | sectionPayload[2]!;
+    const total = 3 + sectionLength;
+    if (total <= sectionPayload.length) {
+      handleSection(pid, sectionPayload.subarray(0, total));
+      pending.delete(pid);
+    } else {
+      pending.set(pid, { data: Buffer.from(sectionPayload), total });
+    }
+  }
+
+  if (declaresVideo && !firstPts.has('video')) return 'the feed has no video';
+  if (declaresAudio && !firstPts.has('audio')) return 'the feed has no audio';
+  const videoPts = firstPts.get('video');
+  const audioPts = firstPts.get('audio');
+  if (videoPts !== undefined && audioPts !== undefined) {
+    let delta = (videoPts - audioPts) % MPEG_TS_PTS_PERIOD;
+    if (delta > MPEG_TS_PTS_PERIOD / 2) delta -= MPEG_TS_PTS_PERIOD;
+    if (Math.abs(delta) > MAX_AV_TIMELINE_OFFSET) {
+      return 'the feed audio and video timelines do not match';
+    }
+  }
+  return null;
+}
+
 /**
  * True when a transport stream starts here.
  *

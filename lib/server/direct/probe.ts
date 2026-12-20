@@ -14,7 +14,7 @@
 // measured; the app hosts the qualities separately, so all of them are kept.
 
 import { upstreamPeek, upstreamText } from '@/lib/server/upstream';
-import { looksLikeMedia, primaryAudioLanguage } from '@/lib/server/media/format';
+import { looksLikeMedia, mpegTsTimelineIssue, primaryAudioLanguage } from '@/lib/server/media/format';
 import {
   audioRendition,
   parseVariants,
@@ -25,7 +25,7 @@ import {
 
 const MANIFEST_TIMEOUT_MS = 6_000;
 const SEGMENT_TIMEOUT_MS = 4_000;
-const SNIFF_BYTES = 2_048;
+const SNIFF_BYTES = 256 * 1024;
 
 /**
  * How many times a door is asked before the feed is given up on.
@@ -76,7 +76,12 @@ export interface DirectProbe {
  * the match, and it may well start answering a minute later.
  */
 export function refusedByProbe(reason: string): boolean {
-  return reason === 'the feed is a recording, not a live feed';
+  return (
+    reason === 'the feed is a recording, not a live feed' ||
+    reason === 'the feed audio and video timelines do not match' ||
+    reason === 'the feed has no audio' ||
+    reason === 'the feed has no video'
+  );
 }
 
 interface Segment {
@@ -260,6 +265,7 @@ export async function probeCandidate(
   // a feed. The sniff includes enough transport packets to read the PMT's
   // audio-language descriptors as well.
   let audioLanguage: string | null = null;
+  let segmentIssue: string | null = null;
   const segmentPlays = async (segment: Segment): Promise<boolean> => {
     for (let attempt = 1; attempt <= DOOR_ATTEMPTS; attempt += 1) {
       if (options.signal?.aborted) return false;
@@ -271,6 +277,11 @@ export async function probeCandidate(
           signal: options.signal,
         });
         if (peek.status >= 200 && peek.status < 300 && looksLikeMedia(peek.head)) {
+          const issue = mpegTsTimelineIssue(peek.head);
+          if (issue) {
+            segmentIssue = issue;
+            return false;
+          }
           audioLanguage = audioLanguage ?? primaryAudioLanguage(peek.head);
           return true;
         }
@@ -284,7 +295,7 @@ export async function probeCandidate(
 
   if (!(await segmentPlays(newest))) {
     if (!previous || !(await segmentPlays(previous))) {
-      return failed('the newest segment did not answer');
+      return failed(segmentIssue || 'the newest segment did not answer');
     }
     newest = previous;
   }

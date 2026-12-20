@@ -88,7 +88,10 @@ export function useServerPool(streamKey: string | null, enabled = true): ServerP
     queryFn: async () => {
       const response = await fetch(`/api/servers?key=${encodeURIComponent(streamKey ?? '')}`, {
         cache: 'no-store',
-        signal: AbortSignal.timeout(15_000),
+        // A cold match may probe several providers and an embedded PPV page
+        // before it has a row; the startup deadline is ten seconds on the
+        // server, so leave headroom instead of flashing "could not resolve".
+        signal: AbortSignal.timeout(30_000),
       });
       if (!response.ok) throw new Error(`Server resolution failed (${response.status})`);
       const payload = (await response.json()) as {

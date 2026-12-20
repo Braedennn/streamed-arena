@@ -681,7 +681,7 @@ export async function upstreamPeek(
   bytes = 376,
   options: UpstreamOptions = {},
 ): Promise<UpstreamPeekResult> {
-  const limit = Math.max(1, Math.min(bytes, 64 * 1024));
+  const limit = Math.max(1, Math.min(bytes, 256 * 1024));
   const response = await requestFollowingRedirects(new URL(url), {
     ...options,
     headers: { ...options.headers, range: `bytes=0-${limit - 1}` },
