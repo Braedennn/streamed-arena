@@ -215,16 +215,17 @@ export async function providerMatchesForMatch(
  * keeps running after this short wait and shares its answer with the channel;
  * an unresolved page remains a usable door instead of becoming an empty pool.
  */
-const EMBED_DISCOVERY_WAIT_MS = 2_500;
+const EMBED_DISCOVERY_WAIT_MS = 8_000;
 
 async function resolveEmbedForDiscovery(page: string, fresh: boolean): Promise<string | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const waitMs = fresh ? 15_000 : EMBED_DISCOVERY_WAIT_MS;
   const answer = resolveEmbed(page, { fresh }).catch(() => null);
   try {
     return await Promise.race([
       answer,
       new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), EMBED_DISCOVERY_WAIT_MS);
+        timer = setTimeout(() => resolve(null), waitMs);
       }),
     ]);
   } finally {
@@ -330,22 +331,34 @@ export async function providerFeedSets(
   const preferred = work.filter((_request, index) => matches[index]?.api.id === 'strmfree');
   let firstFeeds: ProviderFeedCandidate[];
   if (preferred.length > 0) {
-    const answers = await Promise.all(preferred);
-    const feeds = answers.flat();
-    firstFeeds = feeds.length > 0 ? feeds : await firstAny;
+    // A preferred provider gets a short head start; if it has not answered
+    // with a feed in time, the first real provider wins so a slow or empty
+    // preferred board cannot hold up the match. Its late feeds still join as
+    // failover below.
+    let preferredFeeds: ProviderFeedCandidate[] | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const allPreferred = Promise.all(preferred).then((answers) => answers.flat()).catch(() => []);
+    preferredFeeds = await Promise.race([
+      allPreferred,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), 2_500);
+      }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+    firstFeeds = preferredFeeds && preferredFeeds.length > 0 ? preferredFeeds : await firstAny;
   } else {
     firstFeeds = await firstAny;
   }
 
-  const seen = new Set(
-    firstFeeds.map((entry) => `${entry.providerId}|${entry.feed.manifestUrl ?? ''}|${entry.feed.playerUrl ?? ''}`),
-  );
+  const feedKey = (entry: ProviderFeedCandidate) =>
+    `${entry.providerId}|${entry.feed.manifestUrl ?? ''}|${entry.feed.playerUrl ?? ''}|${entry.feed.embedUrl ?? ''}|${entry.feed.title ?? ''}|${entry.feed.quality ?? ''}`;
+  const seen = new Set(firstFeeds.map(feedKey));
   const remaining = Promise.all(
     work.map((request) =>
       request.then((feeds) => {
         const more: ProviderFeedCandidate[] = [];
         for (const entry of feeds) {
-          const key = `${entry.providerId}|${entry.feed.manifestUrl ?? ''}|${entry.feed.playerUrl ?? ''}`;
+          const key = feedKey(entry);
           if (seen.has(key)) continue;
           seen.add(key);
           more.push(entry);

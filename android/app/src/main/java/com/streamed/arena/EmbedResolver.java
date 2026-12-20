@@ -41,11 +41,14 @@ final class EmbedResolver {
     private static final String TAG = "ArenaResolver";
     private static final String ALLOWED_PAGE = "https://taifood-blog.asia";
     private static final String DOOR_REFERER = ALLOWED_PAGE + "/";
+    private static final Pattern EMBED_HOST = Pattern.compile("^[a-z0-9-]+\\.tiktokcdn-eu\\.st$", Pattern.CASE_INSENSITIVE);
     private static final Pattern MEDIA_HOST = Pattern.compile("(^|\\.)indianservers\\.st$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ALLOWED_RESOURCE_HOST =
+        Pattern.compile("(^|\\.)(?:tiktokcdn-eu\\.st|indianservers\\.st|taifood-blog\\.asia|ppv\\.st)$", Pattern.CASE_INSENSITIVE);
     private static final int PORT = 3911;
     private static final int RESOLVE_TIMEOUT_MS = 20_000;
     private static final int RESOLVE_TTL_MS = 5 * 60_000;
-    private static final int WINDOW_KEEP_MS = 45_000;
+    private static final int WINDOW_KEEP_MS = 5_000;
     private static final int REFRESH_COOLDOWN_MS = 15_000;
 
     private final Activity activity;
@@ -279,20 +282,34 @@ final class EmbedResolver {
         return "{\"error\":" + JSONObject.quote(message == null ? "request failed" : message) + "}";
     }
 
-    private static String allowedPage(String raw) {
-        if (raw == null) return null;
+    private static boolean isPpvEmbed(String raw) {
+        if (raw == null) return false;
+        try {
+            String host = URI.create(raw).getHost();
+            return host != null && EMBED_HOST.matcher(host).matches();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isAllowedPage(String raw) {
+        if (raw == null) return false;
         try {
             URI uri = URI.create(raw);
+            if (!"https".equals(uri.getScheme())) return false;
+            String host = uri.getHost();
             String path = uri.getPath();
-            if ("https".equals(uri.getScheme()) && (ALLOWED_PAGE + ":443").equals(uri.getScheme() + "://" + uri.getAuthority())) {
-                return path != null && path.startsWith("/embed/") ? raw : null;
-            }
-            if ("https".equals(uri.getScheme()) && (ALLOWED_PAGE).equals(uri.getScheme() + "://" + uri.getAuthority())) {
-                return path != null && path.startsWith("/embed/") ? raw : null;
-            }
+            if (host == null || path == null || !path.startsWith("/embed/")) return false;
+            int port = uri.getPort();
+            if (port != -1 && port != 443) return false;
+            return "taifood-blog.asia".equalsIgnoreCase(host) || EMBED_HOST.matcher(host).matches();
         } catch (Exception ignored) {
+            return false;
         }
-        return null;
+    }
+
+    private static String allowedPage(String raw) {
+        return isAllowedPage(raw) ? raw : null;
     }
 
     private static boolean isProviderMedia(String raw) {
@@ -424,6 +441,7 @@ final class EmbedResolver {
         long started = System.currentTimeMillis();
         String previous = prefixByPage.get(page);
         PageRequest request = new PageRequest();
+        request.blockExternal = isPpvEmbed(page);
         ui.post(() -> {
             if (closed) {
                 request.ready.countDown();
@@ -436,16 +454,34 @@ final class EmbedResolver {
                 @Override
                 public WebResourceResponse shouldInterceptRequest(WebView webView, WebResourceRequest resource) {
                     String url = resource.getUrl().toString();
-                    if (isSegment(url)) return emptySegment();
-                    if (request.pageReady && isPlaylist(url) && request.url.compareAndSet(null, url)) {
+                    if (request.blockExternal) {
+                        WebResourceResponse blocked = interceptResolverResource(url);
+                        if (blocked != null) return blocked;
+                    } else if (isSegment(url)) {
+                        return emptySegment();
+                    }
+                    if (request.committed && isPlaylist(url) && request.url.compareAndSet(null, url)) {
+                        // Capture the event playlist as soon as the page asks for
+                        // it; waiting for onPageFinished delays resolution when
+                        // the embed keeps loading ads or analytics.
                         request.ready.countDown();
                     }
                     return null;
                 }
 
                 @Override
+                public void onPageCommitVisible(WebView webView, String url) {
+                    if (isAllowedPage(url) && request.view == webView) {
+                        request.committed = true;
+                        request.pageReady = true;
+                        pollPlaylist(webView, request, started);
+                    }
+                }
+
+                @Override
                 public void onPageFinished(WebView webView, String url) {
-                    if (url != null && url.startsWith(ALLOWED_PAGE) && request.view == webView) {
+                    if (isAllowedPage(url) && request.view == webView) {
+                        request.committed = true;
                         request.pageReady = true;
                         pollPlaylist(webView, request, started);
                     }
@@ -479,7 +515,7 @@ final class EmbedResolver {
     }
 
     private void pollPlaylist(WebView view, PageRequest request, long started) {
-        if (closed || request.url.get() != null || request.view != view) return;
+        if (closed || !request.committed || request.url.get() != null || request.view != view) return;
         if (System.currentTimeMillis() - started >= RESOLVE_TIMEOUT_MS) return;
         view.evaluateJavascript(
             "(function(){try{return JSON.stringify(performance.getEntriesByType('resource').map(function(e){return e.name;}).filter(function(u){return /\\.m3u8(?:\\?|$)/i.test(u);}));}catch(e){return '[]';}})()",
@@ -572,8 +608,13 @@ final class EmbedResolver {
             configureView(fetchView);
             fetchView.setWebViewClient(new WebViewClient() {
                 @Override
+                public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest resource) {
+                    return interceptResolverResource(resource.getUrl().toString());
+                }
+
+                @Override
                 public void onPageFinished(WebView view, String url) {
-                    if (url != null && url.startsWith(ALLOWED_PAGE)) fetchReady.countDown();
+                    if (url != null && (url.startsWith(ALLOWED_PAGE) || isAllowedPage(url))) fetchReady.countDown();
                 }
             });
             fetchView.loadUrl(DOOR_REFERER);
@@ -597,6 +638,31 @@ final class EmbedResolver {
     private static WebResourceResponse emptySegment() {
         return new WebResourceResponse("video/mp2t", "binary", 204, "No Content",
             new HashMap<>(), new ByteArrayInputStream(new byte[0]));
+    }
+
+    private static boolean isAllowedResourceHost(String raw) {
+        try {
+            URI uri = URI.create(raw);
+            String scheme = uri.getScheme();
+            if (scheme == null) return true;
+            String lower = scheme.toLowerCase();
+            if (lower.equals("data") || lower.equals("blob") || lower.equals("about")) return true;
+            if (!lower.equals("http") && !lower.equals("https")) return true;
+            String host = uri.getHost();
+            return host != null && ALLOWED_RESOURCE_HOST.matcher(host).find();
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    /** Blocks ad/tracker/cast requests so the event player can start sooner. */
+    private static WebResourceResponse interceptResolverResource(String url) {
+        if (!isAllowedResourceHost(url)) {
+            return new WebResourceResponse("text/plain", "utf-8", 204, "No Content",
+                new HashMap<>(), new ByteArrayInputStream(new byte[0]));
+        }
+        if (isSegment(url)) return emptySegment();
+        return null;
     }
 
     private void destroyPage(PageRequest page) {
@@ -667,6 +733,8 @@ final class EmbedResolver {
         WebView view;
         Runnable cleanup;
         boolean pageReady;
+        boolean blockExternal;
+        boolean committed;
     }
 
     private static final class FetchResult {

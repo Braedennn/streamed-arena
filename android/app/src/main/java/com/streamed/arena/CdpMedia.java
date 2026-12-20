@@ -23,8 +23,26 @@ import java.util.Map;
 /** Raw browser-network reads through the WebView's loopback debugger. */
 final class CdpMedia {
     private static final String ALLOWED_PAGE = "https://taifood-blog.asia";
+    private static final java.util.regex.Pattern EMBED_HOST =
+        java.util.regex.Pattern.compile("^[a-z0-9-]+\\.tiktokcdn-eu\\.st$", java.util.regex.Pattern.CASE_INSENSITIVE);
     private static final int MAX_MEDIA_BYTES = 24 * 1024 * 1024;
     private static final SecureRandom RANDOM = new SecureRandom();
+
+    private static boolean isAllowedPage(String raw) {
+        if (raw == null) return false;
+        try {
+            URI uri = URI.create(raw);
+            if (!"https".equals(uri.getScheme())) return false;
+            String host = uri.getHost();
+            String path = uri.getPath();
+            if (host == null || path == null || !path.startsWith("/embed/")) return false;
+            int port = uri.getPort();
+            if (port != -1 && port != 443) return false;
+            return "taifood-blog.asia".equalsIgnoreCase(host) || EMBED_HOST.matcher(host).matches();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
 
     private CdpMedia() {
     }
@@ -47,7 +65,8 @@ final class CdpMedia {
             JSONObject target = targets.getJSONObject(index);
             String url = target.optString("url");
             String debugger = target.optString("webSocketDebuggerUrl");
-            if ("page".equals(target.optString("type")) && url.startsWith(ALLOWED_PAGE) && !debugger.isEmpty()) {
+            if ("page".equals(target.optString("type")) && !debugger.isEmpty()
+                && (url.startsWith(ALLOWED_PAGE) || isAllowedPage(url))) {
                 return URI.create(debugger).getRawPath();
             }
         }

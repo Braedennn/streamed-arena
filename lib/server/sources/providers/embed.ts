@@ -28,7 +28,12 @@ export function embedReferers(): readonly string[] {
 export function isEmbedPage(raw: string): boolean {
   try {
     const url = new URL(raw);
-    return url.protocol === 'https:' && url.origin === TAIFOOD_HOST && url.pathname.startsWith('/embed/');
+    if (url.protocol !== 'https:' || !url.pathname.startsWith('/embed/')) return false;
+    if (url.origin === TAIFOOD_HOST) return true;
+    // PPV publishes its event players on a browser-only CDN host. The hidden
+    // resolver browser opens the page and captures the event-specific HLS
+    // playlist, which is the same hosting path used for the TAIFOOD door.
+    return /^[a-z0-9-]+\.tiktokcdn-eu\.st$/i.test(url.hostname);
   } catch {
     return false;
   }

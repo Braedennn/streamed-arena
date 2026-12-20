@@ -18,7 +18,7 @@ interface TvPlayerProps {
 }
 
 const CONTROLS_MS = 4_000;
-const STALL_GRACE_MS = 2_000;
+const STALL_GRACE_MS = 6_000;
 
 export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }: TvPlayerProps) {
   const videoRef = React.useRef<HTMLVideoElement>(null);

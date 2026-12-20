@@ -127,8 +127,8 @@ export const daddyliveApi: ProviderApi = {
         // cold request, so give it a short grace period while the second door
         // starts immediately instead of waiting behind it.
         const embedTask = withTimeout(mirrorManifestUrl(channel.id), 4_500);
-        const playerTask = wideIptvPlayer(channel.id).catch(() => null);
-        const wideTask = wideIptvManifestUrl(channel.id).catch(() => null);
+        const playerTask = withTimeout(wideIptvPlayer(channel.id), 5_000);
+        const wideTask = withTimeout(wideIptvManifestUrl(channel.id), 6_000);
         const [embed, player, wide] = await Promise.all([embedTask, playerTask, wideTask]);
 
         const doors: ProviderFeed[] = [

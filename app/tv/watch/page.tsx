@@ -194,7 +194,7 @@ function TvWatchInner() {
       setResolveSlow(false);
       return;
     }
-    const timer = window.setTimeout(() => setResolveSlow(true), 25_000);
+    const timer = window.setTimeout(() => setResolveSlow(true), 35_000);
     return () => window.clearTimeout(timer);
   }, [key, hasMedia, pool.state, shown?.id]);
 

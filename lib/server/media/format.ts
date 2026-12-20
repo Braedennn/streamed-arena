@@ -239,6 +239,12 @@ function embeddedPngTransportStream(body: Buffer): Buffer | null {
 
   let offset = 8;
   for (let guard = 0; guard < 32; guard += 1) {
+    // Some CDN carriers wrap transport packets in a minimal PNG header and
+    // then append the MPEG-TS immediately after the last PNG chunk, without a
+    // custom chunk name. The packet sync chain at the boundary identifies it.
+    if (body.length - offset >= 189 && transportStreamAt(body, offset, body.length - offset)) {
+      return body.subarray(offset);
+    }
     if (offset + 12 > body.length) break;
     const size = body.readUInt32BE(offset);
     const at = offset + 8;

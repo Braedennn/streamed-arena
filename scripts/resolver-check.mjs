@@ -470,6 +470,19 @@ const pngTs = Buffer.concat([pngTsHeader, mpegTs, Buffer.alloc(4)]);
 check('PNG-carried MPEG-TS is recognised from a short probe', looksLikeMedia(pngTs.subarray(0, 376)));
 check('the PNG container is removed without changing the transport stream', unwrapMedia(pngTs).equals(mpegTs));
 
+// Some PPV CDN segments carry a minimal PNG header followed directly by the
+// transport packets, without a named wrapper chunk.
+const pngHeaderOnly = Buffer.alloc(63);
+pngHeaderOnly.writeUInt32BE(0x89504e47, 0);
+pngHeaderOnly.writeUInt32BE(0x0d0a1a0a, 4);
+pngHeaderOnly.writeUInt32BE(13, 8);
+pngHeaderOnly.write('IHDR', 12, 'latin1');
+pngHeaderOnly.writeUInt32BE(18, 33);
+pngHeaderOnly.write('IDAT', 37, 'latin1');
+const pngDirectTs = Buffer.concat([pngHeaderOnly, mpegTs]);
+check('direct PNG-header MPEG-TS is recognised', looksLikeMedia(pngDirectTs));
+check('direct PNG-header transport stream is extracted unchanged', unwrapMedia(pngDirectTs).equals(mpegTs));
+
 // The current browser-door player uses a VP8L chunk instead of EXIF: thirteen
 // bytes of image header, then transport packets for the rest of the chunk.
 const vp8lPayload = Buffer.concat([Buffer.alloc(13), mpegTs]);

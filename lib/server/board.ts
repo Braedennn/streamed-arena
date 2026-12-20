@@ -188,36 +188,54 @@ async function readScoreboardWindow(
   }
 
   const query = dates ? `?dates=${dates}` : '';
-  try {
-    const response = await upstreamText(
-      `https://site.api.espn.com/apis/site/v2/sports/${sport}/${league}/scoreboard${query}`,
-      { headers: { accept: 'application/json' }, timeoutMs: TIMEOUT_MS },
-    );
-    if (response.status < 200 || response.status >= 300) {
+  // ESPN's main API host occasionally rate-limits a machine with Akamai 403s.
+  // Its web API host serves the same scoreboard shape from a separate edge;
+  // trying it first keeps the board and match resolution alive when the main
+  // host refuses.
+  const hosts = ['https://site.web.api.espn.com', 'https://site.api.espn.com'];
+  let lastError = '';
+  for (const host of hosts) {
+    try {
+      const response = await upstreamText(
+        `${host}/apis/site/v2/sports/${sport}/${league}/scoreboard${query}`,
+        { headers: { accept: 'application/json' }, timeoutMs: TIMEOUT_MS },
+      );
+      if (response.status < 200 || response.status >= 300) {
+        lastError = `the scoreboard answered ${response.status}`;
+        if (process.env.ARENA_MEDIA_DEBUG === '1') {
+          console.log(
+            `[board] ${sport}/${league} ${host}: ${lastError} - ${JSON.stringify(response.headers).slice(0, 300)}`,
+          );
+        }
+        continue;
+      }
+      const payload = JSON.parse(response.body) as { events?: RawEvent[] } | RawEvent[];
+      const events = Array.isArray(payload) ? payload : (payload.events ?? []);
+      const list = Array.isArray(events) ? events : [];
+      cache.set(key, { at: Date.now(), events: list });
+      if (cache.size > 256) {
+        const cutoff = Date.now() - SCOREBOARD_CACHE_TTL_MS * 4;
+        for (const [entry, value] of cache) {
+          if (value.at < cutoff) cache.delete(entry);
+        }
+      }
+      return list;
+    } catch (error) {
+      lastError = String(error).slice(0, 160);
       if (process.env.ARENA_MEDIA_DEBUG === '1') {
-        console.log(
-          `[board] ${sport}/${league}: the scoreboard answered ${response.status} - ${JSON.stringify(response.headers).slice(0, 300)}`,
-        );
-      }
-      return [];
-    }
-    const payload = JSON.parse(response.body) as { events?: RawEvent[] } | RawEvent[];
-    const events = Array.isArray(payload) ? payload : (payload.events ?? []);
-    const list = Array.isArray(events) ? events : [];
-    cache.set(key, { at: Date.now(), events: list });
-    if (cache.size > 256) {
-      const cutoff = Date.now() - SCOREBOARD_CACHE_TTL_MS * 4;
-      for (const [entry, value] of cache) {
-        if (value.at < cutoff) cache.delete(entry);
+        console.log(`[board] ${sport}/${league} ${host}: ${lastError}`);
       }
     }
-    return list;
-  } catch (error) {
-    if (process.env.ARENA_MEDIA_DEBUG === '1') {
-      console.log(`[board] ${sport}/${league}: ${String(error).slice(0, 160)}`);
-    }
-    return [];
   }
+  if (cached && cached.events.length > 0) {
+    // A recent scoreboard is better than an empty board during a transient
+    // refusal; it will be replaced as soon as either host answers.
+    return [...cached.events];
+  }
+  if (lastError && process.env.ARENA_MEDIA_DEBUG === '1') {
+    console.log(`[board] ${sport}/${league}: ${lastError}`);
+  }
+  return [];
 }
 
 /**

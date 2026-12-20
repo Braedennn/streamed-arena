@@ -234,7 +234,14 @@ function matchChannel(
     touchChannel(existing.id);
     return rowFor(existing, undefined, undefined, localHost);
   }
-  doors.sort((a, b) => b.score - a.score);
+  doors.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    // In a tie, a door whose playlist has already been resolved is ready to
+    // read now; an unresolved provider page still needs its resolver pass.
+    const aReady = a.upstream.manifestUrl ? 1 : 0;
+    const bReady = b.upstream.manifestUrl ? 1 : 0;
+    return bReady - aReady;
+  });
 
   const best = doors[0];
   if (!best) return null;
@@ -254,10 +261,12 @@ function matchChannel(
   const choice = choiceFor(streamKey);
   if (choice !== AUTO) {
     preferService(channel, choice);
-  } else if (!hasPlayed(channel) && serviceOf(best.upstream) === 'strmfree' && !channel.rejected.has(best.upstream.serverId)) {
-    // A primary board that answered after the grace period still takes over
-    // from the temporary scraper feed. A door rejected by failover is not
-    // immediately resurrected merely because the pool was polled again.
+  } else if (!hasPlayed(channel) && !channel.rejected.has(best.upstream.serverId)) {
+    // A better door that arrives after the grace period (for example an
+    // event-specific PPV feed joining behind a provider channel door) takes
+    // over before playback starts. Once media has played, only a real
+    // failure moves the channel; a rejected door is not resurrected by a
+    // poll.
     preferBest(channel);
   }
   // What the probe measured is the truth until the server has fetched
@@ -420,13 +429,12 @@ export async function resolvePersonalPool(
   const primary = isProviderMatch(streamKey).then((known) =>
     known ? resolveServers(streamKey) : Promise.resolve<ResolvedPool | null>(null),
   ).catch(() => null);
-  const [pool, resolution] = await Promise.all([
-    // resolveServers keeps running and fills its own cache after this grace
-    // period. A healthy direct or API feed can open now; the primary joins on
-    // a later health check instead of adding its full lookup time to startup.
-    withinStartup(primary, null),
-    resolveMatchSources(streamKey),
-  ]);
+  const resolution = await resolveMatchSources(streamKey);
+  // resolveServers keeps running and fills its own cache; only give it a
+  // short grace period. The provider feed path can open immediately and the
+  // legacy pool can join on a later health check without delaying startup or
+  // every poll of a warming server.
+  const pool = await withinStartup(primary, null, 1_500);
 
   // What the app measured for this match is the truth about its feeds, and
   // the board shows it: the card of a match the user has opened carries the

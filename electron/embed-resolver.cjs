@@ -40,6 +40,7 @@ const { URL } = require('node:url');
 
 /** The pages the app is allowed to open. */
 const ALLOWED_ORIGINS = new Set(['https://taifood-blog.asia']);
+const ALLOWED_EMBED_HOST = /^[a-z0-9-]+\.tiktokcdn-eu\.st$/i;
 
 /** The hosts a playlist may come from. */
 const ALLOWED_MEDIA = /(^|\.)indianservers\.st$/i;
@@ -208,7 +209,7 @@ function allowedPage(raw) {
   }
   if (url.protocol !== 'https:') return null;
   const origin = `${url.protocol}//${url.host}`;
-  if (!ALLOWED_ORIGINS.has(origin)) return null;
+  if (!ALLOWED_ORIGINS.has(origin) && !ALLOWED_EMBED_HOST.test(url.hostname)) return null;
   if (!url.pathname.startsWith('/embed/')) return null;
   return url.toString();
 }
@@ -812,7 +813,7 @@ async function runStandalone() {
   });
 }
 
-module.exports = { startResolver, allowedPage, isSegment, shouldBlockSegment, ALLOWED_ORIGINS, ALLOWED_MEDIA };
+module.exports = { startResolver, allowedPage, isSegment, shouldBlockSegment, ALLOWED_ORIGINS, ALLOWED_EMBED_HOST, ALLOWED_MEDIA };
 
 /**
  * Is this the resolver's own process?

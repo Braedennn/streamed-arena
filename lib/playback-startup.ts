@@ -31,7 +31,7 @@ export function watchPlayback(
 ) {
   let playing = false;
   let position = video.currentTime;
-  let deadline = performance.now() + 25_000;
+  let deadline = performance.now() + 40_000;
   const started = () => {
     if (playing) return;
     playing = true;

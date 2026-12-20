@@ -168,6 +168,15 @@ const CITY_ABBREVIATIONS: Record<string, string> = {
   pitt: 'pittsburgh',
 };
 
+// Provider boards occasionally name a college team by a different mascot or
+// with an extra "State" suffix. These aliases normalise the provider's name
+// to the school name so the opponent still decides which team it is.
+const TEAM_ALIASES: Record<string, string> = {
+  'miami redhawk': 'miami',
+  'miami redhawks': 'miami',
+  'stephen f austin state': 'stephen f austin',
+};
+
 function normalizeTeamName(name: string): string {
   const text = name
     .normalize('NFD')
@@ -177,6 +186,8 @@ function normalizeTeamName(name: string): string {
     .replace(/\s+/g, ' ')
     .trim();
   if (!text) return '';
+  const aliased = TEAM_ALIASES[text];
+  if (aliased) return aliased;
   // The abbreviations are expanded one word at a time, so "LA Clippers" and
   // "Los Angeles Clippers" become the same name.
   return text

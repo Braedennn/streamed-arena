@@ -26,7 +26,7 @@ process.env.ARENA_SCRAPERS_ONLY = '1';
 // TV cards do not show speculative feed counts. Resolve a match only when it
 // is opened, and bound simultaneous media buffers on the 2 GB device.
 process.env.ARENA_BOARD_COUNTS = '0';
-process.env.ARENA_INGEST_CONCURRENCY = '2';
+process.env.ARENA_INGEST_CONCURRENCY = '4';
 // There is no Electron binary on Android. The direct HTTP scrapers work
 // locally; a browser-only resolver must never try to launch a desktop app.
 delete process.env.ARENA_RESOLVER_ELECTRON;
