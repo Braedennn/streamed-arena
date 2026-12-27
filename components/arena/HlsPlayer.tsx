@@ -17,7 +17,7 @@ import {
 import { MatchLoadingBackdrop } from '@/components/media/MatchLoadingBackdrop';
 import { cn } from '@/lib/utils';
 import { loadVolumePreference, saveVolumePreference } from '@/lib/volume';
-import { bufferedAheadSeconds, liveSyncSeconds, startupBufferSeconds, START_BUFFER_SECONDS, watchPlayback } from '@/lib/playback-startup';
+import { bufferedAheadSeconds, LIVE_DELAY_SECONDS, liveSyncSeconds, startupBufferSeconds, START_BUFFER_SECONDS, watchPlayback } from '@/lib/playback-startup';
 import type { Fixture } from '@/lib/types';
 
 interface Level {
@@ -28,6 +28,7 @@ interface Level {
 interface HlsPlayerProps {
   src: string;
   onError?: (message: string) => void;
+  onStarved?: () => void;
   onPlaying?: () => void;
   fixture?: Fixture;
 }
@@ -46,7 +47,7 @@ const IDLE_HIDE_MS = 3_000;
 const STALL_GRACE_MS = 2_000;
 const DEFAULT_TARGET_SECONDS = 4;
 
-export function HlsPlayer({ src, onError, onPlaying, fixture }: HlsPlayerProps) {
+export function HlsPlayer({ src, onError, onStarved, onPlaying, fixture }: HlsPlayerProps) {
   const videoRef = React.useRef<HTMLVideoElement>(null);
   const containerRef = React.useRef<HTMLDivElement>(null);
   const hlsRef = React.useRef<HlsType | null>(null);
@@ -111,6 +112,10 @@ export function HlsPlayer({ src, onError, onPlaying, fixture }: HlsPlayerProps) 
     video.addEventListener('playing', markPlayed);
     const stopWatching = watchPlayback(video, (message) => {
       if (cancelled) return false;
+      if (onStarved && (!hasPlayed || stallRetries > 0)) {
+        onStarved();
+        return false;
+      }
       if (!hasPlayed) {
         fail(message);
         return false;
@@ -177,7 +182,7 @@ export function HlsPlayer({ src, onError, onPlaying, fixture }: HlsPlayerProps) 
           maxBufferLength: 90,
           maxMaxBufferLength: 240,
           startPosition: -1,
-          liveSyncDuration: 45,
+          liveSyncDuration: LIVE_DELAY_SECONDS,
           liveSyncOnStallIncrease: 0,
           maxLiveSyncPlaybackRate: 1,
           // There is deliberately no liveMaxLatencyDuration here. A limit
@@ -244,6 +249,7 @@ export function HlsPlayer({ src, onError, onPlaying, fixture }: HlsPlayerProps) 
             hls.recoverMediaError();
             return;
           }
+          if (onStarved && data.type === Hls.ErrorTypes.NETWORK_ERROR) return onStarved();
           fail('HLS playback failed — source may be offline.');
         });
 
@@ -277,7 +283,7 @@ export function HlsPlayer({ src, onError, onPlaying, fixture }: HlsPlayerProps) 
       video.removeAttribute('src');
       video.load();
     };
-  }, [src, attempt]);
+  }, [src, attempt, onStarved]);
 
   React.useEffect(() => {
     const onFullscreenChange = () => setFullscreen(Boolean(document.fullscreenElement));

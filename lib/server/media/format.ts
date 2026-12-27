@@ -206,7 +206,7 @@ function pesPts(payload: Buffer): number | null {
  * each track is enough to spot the broken clock relationship. Non-TS media
  * (fMP4) is left to the caller's codec checks.
  */
-export function mpegTsTimelineIssue(raw: Buffer): string | null {
+export function mpegTsTimelineIssue(raw: Buffer, separateAudio = false): string | null {
   const body = unwrapMedia(raw);
   if (body.length < 188 || body[0] !== 0x47) return null;
   const pmtPids = new Set<number>();
@@ -308,6 +308,7 @@ export function mpegTsTimelineIssue(raw: Buffer): string | null {
   }
 
   if (declaresVideo && !firstPts.has('video')) return 'the feed has no video';
+  if (declaresVideo && !declaresAudio && !separateAudio) return 'video only';
   if (declaresAudio && !firstPts.has('audio')) return 'the feed has no audio';
   const videoPts = firstPts.get('video');
   const audioPts = firstPts.get('audio');

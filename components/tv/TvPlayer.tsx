@@ -6,11 +6,12 @@ import type HlsType from 'hls.js';
 import { tvGoBack } from './SpatialNav';
 import type { TvGame } from './TvGameCard';
 import { TvMatchBackdrop } from './TvMatchBackdrop';
-import { bufferedAheadSeconds, liveSyncSeconds, startupBufferSeconds, START_BUFFER_SECONDS, watchPlayback } from '@/lib/playback-startup';
+import { bufferedAheadSeconds, LIVE_DELAY_SECONDS, liveSyncSeconds, startupBufferSeconds, START_BUFFER_SECONDS, watchPlayback } from '@/lib/playback-startup';
 
 interface TvPlayerProps {
   src: string;
   onError?: (message: string) => void;
+  onStarved?: () => void;
   onPlaying?: () => void;
   title?: string;
   kicker?: string;
@@ -20,13 +21,14 @@ interface TvPlayerProps {
 const CONTROLS_MS = 4_000;
 const STALL_GRACE_MS = 6_000;
 
-export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }: TvPlayerProps) {
+export function TvPlayer({ src, onError, onStarved, onPlaying, title, kicker, game = null }: TvPlayerProps) {
   const videoRef = React.useRef<HTMLVideoElement>(null);
   const [status, setStatus] = React.useState<'loading' | 'playing' | 'paused' | 'error'>('loading');
   const [error, setError] = React.useState<string | null>(null);
   const [controls, setControls] = React.useState(true);
   const [controlsAge, setControlsAge] = React.useState(0);
   const [startupAttempt, setStartupAttempt] = React.useState(0);
+  const [useWebPlayer, setUseWebPlayer] = React.useState(false);
   const retriedRef = React.useRef(false);
   React.useEffect(() => { retriedRef.current = false; }, [src]);
   const onErrorRef = React.useRef(onError);
@@ -83,6 +85,31 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
     const video = videoRef.current;
     if (!video || !src) return;
 
+    const native = (window as Window & {
+      ArenaVideo?: { postMessage(message: string): void; onmessage: ((event: MessageEvent) => void) | null };
+    }).ArenaVideo;
+    const channel = new URL(src, location.href).searchParams.get('channel');
+    if (native && channel && !useWebPlayer && /^[a-zA-Z0-9._-]{1,160}$/.test(channel)) {
+      const stop = () => native.postMessage('stop');
+      const timeout = window.setTimeout(() => setUseWebPlayer(true), 40_000);
+      native.onmessage = ({ data }) => {
+        if (data === 'playing') {
+          window.clearTimeout(timeout);
+          hasPlayedRef.current = true;
+          setStatus('playing');
+          onPlayingRef.current?.();
+        } else if (data === 'fallback') setUseWebPlayer(true);
+      };
+      window.addEventListener('pagehide', stop);
+      native.postMessage(channel);
+      return () => {
+        window.clearTimeout(timeout);
+        window.removeEventListener('pagehide', stop);
+        native.onmessage = null;
+        stop();
+      };
+    }
+
     let cancelled = false;
     let hls: HlsType | null = null;
     let manifestReady = false;
@@ -108,6 +135,10 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
     };
     const stopWatching = watchPlayback(video, (message) => {
       if (cancelled) return false;
+      if (onStarved && (!hasPlayedRef.current || stallRetriesRef.current > 0)) {
+        onStarved();
+        return false;
+      }
       if (!hasPlayedRef.current) {
         if (retriedRef.current) {
           fail(message);
@@ -215,14 +246,14 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
           // server. Keep enough media to ride out recovery without retaining
           // several minutes of already-played and upcoming video.
           backBufferLength: 30,
-          maxBufferLength: 60,
+          maxBufferLength: 90,
           maxMaxBufferLength: 120,
           // Choose one opening position from the window that actually exists.
           // LEVEL_LOADED adapts it before the first fragment is selected. Once
           // playing there is no maximum-latency seek, playback-rate catch-up,
           // or stall-based target movement: the chosen delay simply stays put.
           startPosition: -1,
-          liveSyncDuration: 45,
+          liveSyncDuration: LIVE_DELAY_SECONDS,
           liveSyncOnStallIncrease: 0,
           maxLiveSyncPlaybackRate: 1,
           startFragPrefetch: true,
@@ -283,7 +314,7 @@ export function TvPlayer({ src, onError, onPlaying, title, kicker, game = null }
       video.removeAttribute('src');
       video.load();
     };
-  }, [src, startupAttempt]);
+  }, [src, startupAttempt, onStarved, useWebPlayer]);
 
   React.useEffect(
     () => () => {

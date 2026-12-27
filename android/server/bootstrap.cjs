@@ -16,7 +16,9 @@ if (!fs.existsSync(sourcesFile)) {
 }
 
 process.env.NODE_ENV = 'production';
-process.env.PORT = '3000';
+const phone = fs.existsSync(path.join(__dirname, 'phone.flag'));
+process.env.PORT = phone ? '3002' : '3000';
+process.env.ARENA_RESOLVER_PORT = phone ? '3913' : '3911';
 process.env.HOSTNAME = '127.0.0.1';
 process.env.HOME = dataDir;
 process.env.ARENA_MEDIA_CACHE = mediaDir;

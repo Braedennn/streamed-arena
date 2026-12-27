@@ -363,7 +363,7 @@ assert.equal(parsed[0].source.userAgent, 'PlaylistAgent/2.0');
       providerMatchById: async () => null,
       providerMatchesForMatch: async () => [],
     },
-    '@/lib/server/sources/broadcast': { preferNamedBroadcasts: (feeds) => feeds },
+    '@/lib/server/sources/broadcast': await import('../lib/server/sources/broadcast.ts'),
     '@/lib/server/sources/providers/embed': { isEmbedPage: () => false },
     '@/lib/server/sources/providers/names': { teamsOfTitle: (title) => [title, ''] },
     '@/lib/server/sources/providers/ak47live': {
@@ -448,6 +448,26 @@ assert.equal(parsed[0].source.userAgent, 'PlaylistAgent/2.0');
   assert.equal(cold.sources.length, 1, 'a slow provider door survives the bounded discovery deadline');
   assert.equal(cold.sources[0].unmeasured, true, 'the surviving door can finish warming through its manifest');
   assert.equal(cold.detail, 'provider feeds are still warming');
+
+  mocks['@/lib/server/board'].parseEspnGameId = () => ({ sport: 'football', league: 'nfl', eventId: 'backup' });
+  mocks['@/lib/server/board'].espnGameById = async () => ({
+    ...coldEvent, home: { name: 'Alpha United' }, away: { name: 'Beta City' }, networks: ['CBS'],
+  });
+  mocks['@/lib/server/sources/providers'].providerFeedSets = async () => ({
+    first: ['CBS USA', 'NFL Sunday Ticket'].map((title, index) => ({
+      providerId: 'test', providerLabel: 'Test', event: coldEvent,
+      feed: { title, eventId: coldEvent.id, quality: 'HD', referers: [],
+        embedUrl: 'https://example.test/' + index,
+        manifestUrl: index ? 'https://example.test/backup.m3u8' : null },
+    })),
+    remaining: Promise.resolve([]),
+  });
+  mocks['@/lib/server/direct/probe'].probeCandidate = async () => ({
+    ok: true, variants: [{ quality: '720p' }], latencyMs: 100, edgeAgeSeconds: 4, mediaSequence: 100,
+  });
+  const backup = await module.exports.resolveMatchSources('backup-football-check');
+  assert.equal(backup.sources[0]?.candidate.title, 'NFL Sunday Ticket', 'an offline named station cannot hide a playable event backup');
+  assert.equal(backup.sources[0]?.unmeasured, false);
 }
 
 console.log('startup selection and AK47 checks passed');

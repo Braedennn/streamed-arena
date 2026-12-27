@@ -28,6 +28,7 @@ import {
 } from '@/lib/server/streamfree';
 import {
   channelsForStream,
+  currentUpstream,
   doorRank,
   ensureChannel,
   hasPlayed,
@@ -261,7 +262,9 @@ function matchChannel(
   const choice = choiceFor(streamKey);
   if (choice !== AUTO) {
     preferService(channel, choice);
-  } else if (!hasPlayed(channel) && !channel.rejected.has(best.upstream.serverId)) {
+  } else if ((!hasPlayed(channel) || (currentUpstream(channel)?.videoOnly &&
+    resolution.sources.some((source) => !source.unmeasured && `source-${source.id}` === best.upstream.serverId))) &&
+    !channel.rejected.has(best.upstream.serverId)) {
     // A better door that arrives after the grace period (for example an
     // event-specific PPV feed joining behind a provider channel door) takes
     // over before playback starts. Once media has played, only a real

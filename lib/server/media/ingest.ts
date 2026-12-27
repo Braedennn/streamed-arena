@@ -481,6 +481,7 @@ function pumpDownloads(channel: MediaChannel, state: DownloadState): void {
           held.sequence >= channel.publishFloor &&
           readingCurrent(channel, serverId, generation, state)
         ) {
+          if (held.sequence > channel.lastAppSequence) channel.retryServerId = serverId;
           holdSegment(channel, held);
         }
       })

@@ -456,7 +456,7 @@ setx ARENA_CODESIGN_SUBJECT "TotallyNoire"            # subject lookup
 Order matters: Authenticode rewrites the binaries, so it runs **before** `sign-release` — the
 Ed25519 signature is computed over the final, signed bytes, and clients verify exactly what ships.
 
-## Android TV
+## Android TV and phones
 
 The Android TV app is a standalone Capacitor Leanback app for the same `/tv` interface. It embeds
 Node.js 24 with `@capawesome/capacitor-nodejs` and runs the production Next.js server, HTTP scrapers,
@@ -464,7 +464,12 @@ media cache, delayed playback, and failover on the TV itself. After a bundled lo
 that the local server is ready, it opens `http://127.0.0.1:3000/tv`. No PC host, second app, or root
 is required, and the app never loads its interface from a LAN address.
 
-`npm run build:apk` builds both the server and the APK. The build uses the project-local
+The phone app runs the same server on port 3002 and opens `/phone`. It supports portrait and
+landscape, touch playback controls, team and league search, and saved games. Its package ID
+is `com.streamed.arena.phone`, so it can be installed alongside the TV app. Both use Media3
+for native HLS playback on compatible WebViews and retain a web player fallback.
+
+`npm run build:apk` builds the server and both APKs. The build uses the project-local
 `.android-sdk` when present, or the standard Android SDK location otherwise. It needs the Android 36
 platform, NDK 27.0.12077973, and CMake 3.22.1; the first Gradle build also downloads the plugin's
 checksum-verified Node runtime. Server updates preserve the preferences and source settings stored
@@ -472,17 +477,19 @@ outside the replaceable Node project.
 
 ```powershell
 npm run build:apk
+# release/Streamed-Arena-Phone.apk
 # release/Streamed-Arena-TV.apk
 adb connect 192.168.0.212:5555
 adb -s 192.168.0.212:5555 install -r release/Streamed-Arena-TV.apk
 ```
 
-The APK is debug-signed for direct installation. Android TV uses DPAD navigation, Back, persistent
+The release APKs use the existing debug signing key for sideloading and update compatibility.
+Android TV uses DPAD navigation, Back, persistent
 WebView preferences, and the device's native keyboard for Search and Add teams; there is no custom
 on-screen keyboard in the app.
 
 On launch and every minute, the native updater watches GitHub's release feed. When the feed changes,
-it checks the latest release for a newer `Streamed-Arena-TV.apk`; unchanged minutes do not consume the
+it looks for the device's own APK name listed above. Unchanged minutes do not consume the
 GitHub API's hourly request limit. It downloads in the background and verifies the release's size and
 SHA-256, plus the APK package name and version, before opening Android's installer. Android may ask
 once for permission to install apps from Streamed Arena, and confirms each update through the system installer.

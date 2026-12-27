@@ -34,7 +34,8 @@ public final class ArenaUpdater {
         "https://api.github.com/repos/Braedennn/streamed-arena/releases/latest";
     private static final String RELEASE_FEED_URL =
         "https://github.com/Braedennn/streamed-arena/releases.atom";
-    private static final String APK_ASSET_NAME = "Streamed-Arena-TV.apk";
+    private static final String APK_ASSET_NAME = MainActivity.PHONE
+        ? "Streamed-Arena-Phone.apk" : "Streamed-Arena-TV.apk";
     private static final long CHECK_INTERVAL_MS = 60_000L;
 
     private final Activity activity;
@@ -254,8 +255,8 @@ public final class ArenaUpdater {
         if (!directory.exists() && !directory.mkdirs()) {
             throw new IOException("Could not create the update directory");
         }
-        File apk = new File(directory, "Streamed-Arena-TV.apk");
-        File part = new File(directory, "Streamed-Arena-TV.apk.part");
+        File apk = new File(directory, APK_ASSET_NAME);
+        File part = new File(directory, APK_ASSET_NAME + ".part");
         if (part.exists() && !part.delete()) throw new IOException("Could not replace the partial download");
 
         MessageDigest digest = MessageDigest.getInstance("SHA-256");

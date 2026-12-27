@@ -18,6 +18,7 @@ export type ChannelState = 'warming' | 'ready' | 'error';
 export interface ChannelUpstream {
   /** The server the app resolved it: "<slot>-<quality>-<backend>". */
   readonly serverId: string;
+  readonly videoOnly?: boolean;
   /** The upstream playlist, token included. */
   readonly manifestUrl: string;
   /** Separate audio paired with this video by its master playlist. */
@@ -235,6 +236,8 @@ export interface MediaChannel {
   lastAppSequence: number;
   /** When the last new segment was fetched. */
   lastSegmentAt: number;
+  /** One retry of a proven feed if the next unresolved provider fails. */
+  retryServerId?: string;
   /** When the channel started reading its current address. */
   readingSince: number;
   /** When the match was looked up again for fresh doors. */
@@ -492,7 +495,13 @@ function mergeUpstreams(channel: MediaChannel, upstreams: readonly ChannelUpstre
       if (!tokenRefresh && current && current.serverId === next.serverId) moved = true;
       if (tokenRefresh && current && current.serverId === next.serverId) channel.mediaUri = null;
     }
-    merged.push(before ? { ...before, ...next } : next);
+    // Pool results describe the master. Keep the audio discovered by ingest
+    // while the cached video rendition still belongs to that same master.
+    if (before?.audio && !next.audio && before.manifestUrl === next.manifestUrl) {
+      merged.push({ ...before, ...next, audio: before.audio });
+    } else {
+      merged.push(before ? { ...before, ...next } : next);
+    }
   }
   // A door that is not in the new list is not a door that is dead: it is kept
   // at the end, as the way out when the doors of the new list are done. Only

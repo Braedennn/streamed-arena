@@ -2,21 +2,19 @@
 
 import * as React from 'react';
 import { Suspense } from 'react';
-import { useSearchParams } from 'next/navigation';
+import { usePathname, useSearchParams } from 'next/navigation';
 import { AlertCircle, ArrowLeft, Loader2, RotateCcw } from 'lucide-react';
 import { TvPlayer } from '@/components/tv/TvPlayer';
 import { TvMatchBackdrop } from '@/components/tv/TvMatchBackdrop';
 import type { TvGame } from '@/components/tv/TvGameCard';
 import { tvGoBack } from '@/components/tv/SpatialNav';
-import { useServerPool } from '@/lib/servers';
+import { useMediaReady, useServerPool } from '@/lib/servers';
 import { useTvBoard } from '@/lib/tv-board';
 import { useTvNow } from '@/lib/tv-clock';
 import type { ServerCandidate } from '@/lib/types';
 import { countdownLabel } from '@/lib/tv-model';
 
 const HEARTBEAT_MS = 10_000;
-const RETRY_MS = 1_500;
-const FAILOVER_COOLDOWN_MS = 20_000;
 
 function watchSession(): string {
   const random = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -56,6 +54,22 @@ function WatchMessage({
   onRetry?: () => void;
   game?: TvGame | null;
 }) {
+  if (usePathname() === '/phone/watch') {
+    return (
+      <main className="grid min-h-[100dvh] place-items-center bg-[#090a0e] p-5 text-center text-white">
+        <div className="max-w-md" role={error ? 'alert' : 'status'}>
+          <p className="text-xs font-bold uppercase tracking-widest text-red-400">{game?.league || 'Streamed Arena'}</p>
+          <h1 className="mt-3 text-xl font-bold">{game?.title || title}</h1>
+          <p className="mt-3 text-sm text-white/70">{message}</p>
+          {countdown && <p className="mt-3 font-mono text-3xl" aria-label={`Starts in ${countdown}`}>{countdown}</p>}
+          <div className="mt-6 flex flex-wrap justify-center gap-3 text-sm font-semibold">
+            <button className="flex h-12 items-center gap-2 rounded-xl bg-white/10 px-5" onClick={tvGoBack}><ArrowLeft size={18} /> Games</button>
+            {onRetry && <button className="h-12 rounded-xl bg-red-600 px-5" onClick={onRetry}>Try again</button>}
+          </div>
+        </div>
+      </main>
+    );
+  }
   return (
     <div className="relative grid min-h-[100dvh] place-items-center overflow-hidden bg-black px-10 text-center">
       {game ? (
@@ -73,7 +87,7 @@ function WatchMessage({
           </>
         )}
         <div className="mt-5 flex items-center justify-center gap-3 text-white/45">
-          {!error ? <Loader2 className="h-4 w-4 animate-spin text-[#ed4352]" aria-hidden /> : null}
+          {!error && !countdown && !onRetry ? <Loader2 className="h-4 w-4 animate-spin text-[#ed4352]" aria-hidden /> : null}
           <p className="text-[11px] font-semibold uppercase tracking-[0.2em]">{message}</p>
         </div>
         {countdown ? (
@@ -122,14 +136,12 @@ function TvWatchInner() {
   const now = useTvNow(1);
   const [session] = React.useState(watchSession);
   const lastGoodRef = React.useRef<ServerCandidate | null>(null);
-  const readyIdsRef = React.useRef(new Set<string>());
   const [resolveSlow, setResolveSlow] = React.useState(false);
 
   const boardRow = games.find((game) => game.streamKey === key) ?? null;
 
   React.useEffect(() => {
     lastGoodRef.current = null;
-    readyIdsRef.current.clear();
     setResolveSlow(false);
   }, [key]);
 
@@ -166,37 +178,30 @@ function TvWatchInner() {
   const server = pool.servers[0] ?? null;
   React.useEffect(() => {
     if (!server) return;
-    if (server.state === 'ready') {
-      readyIdsRef.current.add(server.id);
+    if (server.state !== 'error') {
       lastGoodRef.current = server;
     }
   }, [server]);
 
   const candidate = server?.state === 'error' ? null : server;
   const shown = candidate ?? lastGoodRef.current;
-  const hasMedia = Boolean(shown && (shown.state === 'ready' || readyIdsRef.current.has(shown.id)));
+  const { ready: hasMedia, bufferSeconds, recheck } = useMediaReady(key, shown);
   const url = shown?.proxyUrl ?? '';
   const title = boardRow?.title || shown?.backendLabel || '';
   const kickoff = boardRow?.kickoff ?? 0;
-  const isUpcoming = Boolean(boardRow && !boardRow.live && kickoff > now);
-
-  React.useEffect(() => {
-    if (!key || hasMedia || pool.state === 'refused') return;
-    const timer = window.setTimeout(pool.refresh, RETRY_MS);
-    return () => window.clearTimeout(timer);
-  }, [key, hasMedia, pool.state, pool.refresh]);
+  const isUpcoming = kickoff > now;
 
   // Provider fallback can take a few seconds (for example when the primary
   // feed is rejected for language and another provider is still warming).
   // Do not flash "could not resolve" during that normal warm-up window.
   React.useEffect(() => {
-    if (!key || hasMedia || pool.state === 'refused') {
+    if (!key || isUpcoming || hasMedia || pool.state === 'refused') {
       setResolveSlow(false);
       return;
     }
     const timer = window.setTimeout(() => setResolveSlow(true), 35_000);
     return () => window.clearTimeout(timer);
-  }, [key, hasMedia, pool.state, shown?.id]);
+  }, [key, isUpcoming, hasMedia, pool.state === 'refused']);
 
   const retry = React.useCallback(() => {
     // Let the server decide whether the upstream is actually dead. Dropping
@@ -211,15 +216,16 @@ function TvWatchInner() {
   if (!shown && pool.state === 'refused') {
     return <WatchMessage title={title || 'Coverage unavailable'} message="This match is not carried by the TV scrapers" error />;
   }
-  if (!shown && (pool.isError || (resolveSlow && pool.state === 'unknown' && !isUpcoming))) {
-    return <WatchMessage title={title || 'Could not find the match'} message="The local server could not resolve a feed" error onRetry={retry} />;
-  }
-  if (!shown || !url) {
+  if (!shown || !url || !hasMedia) {
     return (
       <WatchMessage
         title={title || 'Preparing your match'}
-        message={pool.state === 'waiting' ? 'Waiting for coverage to begin' : 'Finding the best available feed'}
-        countdown={isUpcoming ? countdownLabel(kickoff, now) : undefined}
+        message={bufferSeconds ? `Preparing playback · ${bufferSeconds}s buffered`
+          : isUpcoming ? 'Waiting for coverage · Playback will start automatically'
+          : resolveSlow ? 'No video available yet · Checking automatically'
+          : shown || pool.state === 'waiting' ? 'Waiting for coverage to begin' : 'Finding the best available feed'}
+        onRetry={resolveSlow && !isUpcoming && !bufferSeconds ? retry : undefined}
+        countdown={isUpcoming && !bufferSeconds ? countdownLabel(kickoff, now) : undefined}
         game={boardRow}
       />
     );
@@ -233,6 +239,7 @@ function TvWatchInner() {
         kicker={[boardRow?.league, shown.quality].filter(Boolean).join(' · ')}
         game={boardRow}
         onError={retry}
+        onStarved={recheck}
       />
     </div>
   );

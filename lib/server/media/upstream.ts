@@ -128,6 +128,7 @@ export function upstreamOf(source: ResolvedSource): ChannelUpstream | null {
 
   return {
     serverId: `source-${source.id}`,
+    videoOnly: source.videoOnly,
     manifestUrl: candidate.manifestUrl,
     audio: candidate.audio,
     referers: candidate.referers,
@@ -462,6 +463,19 @@ export function rotateUpstream(channel: MediaChannel, force = false): boolean {
   const preferred = channel.preferredService;
   // The doors of the chosen service first, then the rest of them.
   const order: number[] = [];
+  // A long list of unresolved pages can take minutes to exhaust. After one
+  // fails, retry the last working playlist once if no resolved alternative
+  // remains. Only a new segment earns another retry.
+  if (!current?.manifestUrl && channel.retryServerId &&
+    !channel.upstreams.some((entry) => entry.manifestUrl && !channel.rejected.has(entry.serverId))) {
+    const index = channel.upstreams.findIndex((entry) => entry.serverId === channel.retryServerId);
+    const previous = channel.upstreams[index];
+    channel.retryServerId = undefined;
+    if (previous?.manifestUrl && qualityAllowed(previous) && (!preferred || serviceOf(previous) === preferred)) {
+      channel.rejected.delete(previous.serverId);
+      order.push(index);
+    }
+  }
   if (preferred) {
     for (let step = 1; step <= total; step += 1) {
       const index = (channel.upstreamIndex + step) % total;

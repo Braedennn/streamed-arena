@@ -1,4 +1,4 @@
-// Builds the standalone Android TV app, including its on-device Node server.
+// Builds the Android TV and phone apps with their on-device Node server.
 import { execFileSync, execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -75,6 +75,18 @@ rmSync(join(android, 'app', 'src', 'main', 'assets', 'nodejs-project'), { recurs
 const capacitor = join(root, 'node_modules', '@capacitor', 'cli', 'bin', 'capacitor');
 execFileSync(process.execPath, [capacitor, 'sync', 'android'], { cwd: root, stdio: 'inherit' });
 
+// Overlay only the phone entry point and device settings on the shared server.
+const phoneAssets = join(android, 'app', 'build', 'generated', 'phoneAssets');
+mkdirSync(join(phoneAssets, 'public', 'nodejs-project'), { recursive: true });
+writeFileSync(join(phoneAssets, 'public', 'nodejs-project', 'phone.flag'), 'phone');
+writeFileSync(join(phoneAssets, 'public', 'index.html'), readFileSync(join(mobileDir, 'index.html'), 'utf8')
+  .replace('Streamed Arena TV', 'Streamed Arena')
+  .replace('127.0.0.1:3000/tv', '127.0.0.1:3002/phone'));
+const config = JSON.parse(readFileSync(join(android, 'app', 'src', 'main', 'assets', 'capacitor.config.json'), 'utf8'));
+writeFileSync(join(phoneAssets, 'capacitor.config.json'), JSON.stringify({
+  ...config, appId: 'com.streamed.arena.phone', appName: 'Streamed Arena',
+}));
+
 const projectSdk = join(root, '.android-sdk');
 const standardSdk = process.platform === 'win32'
   ? join(process.env.LOCALAPPDATA ?? '', 'Android', 'Sdk')
@@ -91,11 +103,15 @@ const options = {
   env: { ...process.env, ANDROID_HOME: sdk, ANDROID_SDK_ROOT: sdk, GRADLE_USER_HOME: gradleHome },
   stdio: 'inherit',
 };
-if (windows) execSync(`call "${gradlew}" assembleDebug`, options);
-else execFileSync(gradlew, ['assembleDebug'], options);
+const tasks = [':app:assembleTvRelease', ':app:assemblePhoneRelease', '--max-workers=2'];
+if (windows) execSync(`call "${gradlew}" ${tasks.join(' ')}`, options);
+else execFileSync(gradlew, tasks, options);
 
-const built = join(android, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
-const output = join(root, 'release', 'Streamed-Arena-TV.apk');
-mkdirSync(dirname(output), { recursive: true });
-copyFileSync(built, output);
-console.log(`APK: ${output}`);
+for (const device of ['TV', 'Phone']) {
+  const flavor = device.toLowerCase();
+  const built = join(android, 'app', 'build', 'outputs', 'apk', flavor, 'release', `app-${flavor}-release.apk`);
+  const output = join(root, 'release', `Streamed-Arena-${device}.apk`);
+  mkdirSync(dirname(output), { recursive: true });
+  copyFileSync(built, output);
+  console.log(`APK: ${output}`);
+}

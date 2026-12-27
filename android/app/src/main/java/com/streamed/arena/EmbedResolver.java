@@ -45,7 +45,7 @@ final class EmbedResolver {
     private static final Pattern MEDIA_HOST = Pattern.compile("(^|\\.)indianservers\\.st$", Pattern.CASE_INSENSITIVE);
     private static final Pattern ALLOWED_RESOURCE_HOST =
         Pattern.compile("(^|\\.)(?:tiktokcdn-eu\\.st|indianservers\\.st|taifood-blog\\.asia|ppv\\.st)$", Pattern.CASE_INSENSITIVE);
-    private static final int PORT = 3911;
+    private static final int PORT = MainActivity.PHONE ? 3913 : 3911;
     private static final int RESOLVE_TIMEOUT_MS = 20_000;
     private static final int RESOLVE_TTL_MS = 5 * 60_000;
     private static final int WINDOW_KEEP_MS = 5_000;

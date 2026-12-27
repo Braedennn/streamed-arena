@@ -16,7 +16,7 @@
 // POST   /api/media/subscribe?key=<stream_key>[&warm=2][&session=<name>]
 // DELETE /api/media/subscribe?key=<stream_key>[&session=<name>]
 
-import { channelIdFor, channelsForStream, getChannel } from '@/lib/server/media/channels';
+import { channelIdFor, channelsForStream, getChannel, publishableWindow, touchChannel } from '@/lib/server/media/channels';
 import { ensureIngest, stopIngest } from '@/lib/server/media/ingest';
 import { resolvePersonalPool } from '@/lib/server/media/pool';
 import { addWatcher, removeWatcher, watcherCount } from '@/lib/server/media/watchers';
@@ -36,6 +36,27 @@ export async function POST(request: Request) {
 
   if (!KEY.test(key)) {
     return Response.json({ error: 'key is required' }, { status: 400 });
+  }
+
+  // Check the selected channel without resolving every provider again.
+  const channelId = searchParams.get('channel');
+  if (channelId) {
+    const channel = getChannel(channelId);
+    if (!channel || channel.streamKey !== key) {
+      return Response.json({ error: 'unknown channel' }, { status: 404 });
+    }
+    touchChannel(channelId);
+    ensureIngest(channel);
+    // An idle channel can still have a playable but expired window on disk.
+    const available = (track: typeof channel) => {
+      if (!track || !track.lastSegmentAt ||
+        Date.now() - track.lastSegmentAt >= Math.max(45_000, track.targetDuration * 4_000)) return 0;
+      return publishableWindow(track).reduce((sum, entry) => sum + entry.segment.duration, 0);
+    };
+    const audio = channel.audio && getChannel(channel.audio.channelId);
+    const videoSeconds = available(channel);
+    const seconds = channel.audio ? Math.min(videoSeconds, audio ? available(audio) : 0) : videoSeconds;
+    return Response.json({ seconds, lastSegmentAt: channel.lastSegmentAt }, { headers: { 'cache-control': 'no-store' } });
   }
 
   // The page is watching. The first word of a watching page starts the

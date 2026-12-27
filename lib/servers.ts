@@ -3,6 +3,7 @@
 import * as React from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { ServerCandidate } from '@/lib/types';
+import { reserveReady } from '@/lib/playback-startup';
 
 // Client side of the server pool. The heavy lifting (reading the embed pages,
 // probing every quality/slot/backend combination, measuring live-edge lag) all
@@ -80,6 +81,54 @@ export function serverRows(
   limit = MAX_SERVER_ROWS,
 ): ServerCandidate[] {
   return servers.slice(0, limit);
+}
+
+/** Start HLS only after ingest has published media. Once mounted, let the
+ * player keep its buffer through temporary upstream changes. */
+export function useMediaReady(key: string, server: ServerCandidate | null) {
+  const channel = server?.playerUrl ? undefined : server?.channelId;
+  const [readyUrl, setReadyUrl] = React.useState('');
+  const [bufferSeconds, setBufferSeconds] = React.useState(0);
+  const [retryAt, setRetryAt] = React.useState(0);
+  const recheck = React.useCallback(() => {
+    setReadyUrl('');
+    setRetryAt(Date.now());
+  }, []);
+  const url = channel && key
+    ? '/api/media/subscribe?' + new URLSearchParams({ key, channel })
+    : '';
+  React.useEffect(() => {
+    setReadyUrl('');
+    setBufferSeconds(0);
+    if (!url) return;
+    let stopped = false;
+    let firstMediaAt = 0;
+    let timer: number;
+    const check = async () => {
+      try {
+        const response = await fetch(url, { method: 'POST', signal: AbortSignal.timeout(5_000) });
+        const status = response.ok ? await response.json() : null;
+        if (stopped) return;
+        const seconds = status?.lastSegmentAt > retryAt ? Number(status.seconds) || 0 : 0;
+        setBufferSeconds(Math.floor(seconds));
+        if (seconds > 0 && !firstMediaAt) firstMediaAt = performance.now();
+        if (reserveReady(seconds, performance.now() - firstMediaAt)) {
+          setReadyUrl(url);
+          return;
+        }
+      } catch {
+        // The local server may still be starting.
+      }
+      if (!stopped) timer = window.setTimeout(check, 2_000);
+    };
+    void check();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [url, retryAt]);
+  const ready = url ? readyUrl === url : Boolean(server && (server.playerUrl || server.state === 'ready'));
+  return { ready, bufferSeconds, recheck: url ? recheck : undefined };
 }
 
 export function useServerPool(streamKey: string | null, enabled = true): ServerPool {

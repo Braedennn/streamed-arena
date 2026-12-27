@@ -30,7 +30,7 @@ import {
   retainedSegmentNames,
 } from '../lib/server/media/channels.ts';
 import { automaticQualityAllowed } from '../lib/server/media/quality.ts';
-import { bufferedAheadSeconds, liveSyncSeconds, startupBufferSeconds } from '../lib/playback-startup.ts';
+import { bufferedAheadSeconds, reserveReady, liveSyncSeconds, startupBufferSeconds } from '../lib/playback-startup.ts';
 
 assert.deepEqual(
   ['540p', '480p'].map((quality) => automaticQualityAllowed(quality)),
@@ -169,6 +169,12 @@ const makePesPacket = (pid, streamId, pts) => {
   p[17] = 0x01 | ((pts % 128) * 2);
   return p;
 };
+const videoMap = makePmtPacket();
+videoMap[7] = 18; // End the program map after the H.264 entry and CRC.
+const videoOnly = Buffer.concat([makePatPacket(), videoMap, makePesPacket(0x100, 0xe0, 90000)]);
+assert.equal(mpegTsTimelineIssue(videoOnly), 'video only');
+assert.equal(mpegTsTimelineIssue(videoOnly, true), null, 'separate audio is valid for a video-only rendition');
+
 const timelineTs = (videoPts, audioPts) => Buffer.concat([
   makePatPacket(),
   makePmtPacket(),
@@ -316,7 +322,11 @@ assert.equal(currentUpstream(sticky)?.serverId, 'strmfree-cdn', 'the playing doo
 
 assert.equal(INITIAL_PUBLISHED_SEGMENTS, 3, 'the initial publication threshold defaults to three');
 assert.equal(liveSyncSeconds(12, 4), 12, 'a cold window starts as far behind the edge as it can');
-assert.equal(liveSyncSeconds(160, 4), 45, 'a deep cache starts forty-five seconds behind the live edge');
+assert.equal(liveSyncSeconds(160, 4), 75, 'a deep cache starts 75 seconds behind the live edge');
+assert.equal(reserveReady(0, 60000), false);
+assert.equal(reserveReady(12, 15000), false);
+assert.equal(reserveReady(12, 16000), true);
+assert.equal(reserveReady(36, 0), true);
 for (const duration of [0.5, 1, 2, 4, 6, 10]) {
   for (const count of [3, 4, 8, 40]) {
     const window = duration * count;
@@ -324,7 +334,7 @@ for (const duration of [0.5, 1, 2, 4, 6, 10]) {
     const opening = startupBufferSeconds(window, duration);
     assert.ok(delay <= window, 'the start is inside the playlist');
     assert.ok(delay >= opening + duration, 'a full segment of headroom exists before the live edge');
-    assert.ok(opening > 0 && opening <= Math.min(5, duration * 2), 'no wait for a third download');
+    assert.ok(opening > 0 && opening <= Math.min(10, duration * 3), 'opening reserve is bounded');
   }
 }
 

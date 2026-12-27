@@ -452,6 +452,13 @@ try {
   assert.equal(audioChannel.upstreams[0]?.manifestUrl, alternateAudioManifest);
   assert.equal(audioChannel.upstreams[0]?.fixed, true);
   const audioGeneration = audioChannel.generation;
+  // A pool poll reports the master URL without its discovered rendition.
+  channels.ensureChannel({
+    streamKey: audioParent.streamKey,
+    slot: audioParent.slot,
+    quality: '720p',
+    upstreams: [{ ...audioParent.upstreams[0], audio: undefined }],
+  });
   await ingest.ingestOnce(audioParent);
   assert.equal(audioParent.audio?.channelId, audioId, 'audio remains attached after the master becomes a cached media URI');
   assert.equal(channels.currentUpstream(audioParent)?.audio?.uri, alternateAudioManifest, 'the active media upstream retains its audio association');
@@ -601,6 +608,21 @@ try {
     '@/lib/server/sources/providers/embed': { forgetEmbed: () => {}, isEmbedPage: () => false },
     '@/lib/server/resolver': { resolverForget: async () => {} },
   });
+  const pregame = channels.ensureChannel({
+    streamKey: 'pregame-recovery',
+    slot: 'match',
+    quality: '1080p',
+    upstreams: ['played', 'page1', 'page2', 'page3'].map((serverId, index) => ({
+      serverId, manifestUrl: index ? '' : oldManifest, referers: [''], personal: false,
+    })),
+  });
+  pregame.retryServerId = 'played';
+  for (const expected of ['page1', 'played', 'page2', 'page3']) {
+    assert.equal(mediaUpstream.rotateUpstream(pregame, true), true);
+    assert.equal(channels.currentUpstream(pregame)?.serverId, expected, 'retry the proven feed only once before exhausting unresolved pages');
+  }
+  assert.equal(mediaUpstream.rotateUpstream(pregame, true), false);
+
   assert.equal(await mediaUpstream.refreshUpstream(emptyReplacement, emptyReplacement.upstreams[0]), null, 'an unchanged fixed door is not a successful refresh');
   assert.equal(
     mediaUpstream.tokenExpiryMs('https://cdn.test/ESPN/index.m3u8?token=RVNQTnxub19jaGVja19pcHwxNzk3NjUwMjgw.signature'),

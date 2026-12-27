@@ -1,6 +1,12 @@
-export const START_BUFFER_SECONDS = 5;
+export const START_BUFFER_SECONDS = 10;
 /** How far behind the live edge a healthy stream plays when the window allows. */
-export const LIVE_DELAY_SECONDS = 45;
+export const LIVE_DELAY_SECONDS = 75;
+
+/** Give a cold channel time to accumulate media, even with a short upstream
+ * playlist. A short but playable feed must still open within a bounded wait. */
+export function reserveReady(seconds: number, elapsedMs: number): boolean {
+  return seconds > 0 && (seconds >= 36 || elapsedMs >= 16_000);
+}
 
 /** A cold player starts with the window that exists, not the one it wants later. */
 export function liveSyncSeconds(
@@ -20,14 +26,14 @@ export function liveSyncSeconds(
   );
 }
 
-/** Start after one or two fragments while prefetch fills the remaining reserve. */
+/** Leave room for a full fragment at the edge of short playlists. */
 export function startupBufferSeconds(
   windowSeconds: number,
   targetDuration: number,
   maximumSeconds = START_BUFFER_SECONDS,
 ): number {
   if (!Number.isFinite(windowSeconds) || windowSeconds <= 0) return Math.min(maximumSeconds, targetDuration * 2);
-  return Math.min(maximumSeconds, targetDuration * 2, windowSeconds * 0.6);
+  return Math.min(maximumSeconds, targetDuration * 3, windowSeconds * 0.6);
 }
 
 /** Monitor the media clock: successful playlist reloads alone don't mean playback. */

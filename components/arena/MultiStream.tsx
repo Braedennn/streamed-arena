@@ -10,7 +10,7 @@ import { HlsPlayer } from '@/components/arena/HlsPlayer';
 import { ProviderPlayer } from '@/components/arena/ProviderPlayer';
 import { badgeUrl } from '@/lib/api';
 import { useFixtures, useSportsQuery } from '@/lib/hooks';
-import { isFresh, useServerPool } from '@/lib/servers';
+import { isFresh, useMediaReady, useServerPool } from '@/lib/servers';
 import { readValue, writeValue } from '@/lib/store';
 import { cn, FALLBACK_SPORTS, initials, kickoffParts, splitTitle, sportName } from '@/lib/utils';
 import type { Fixture, Sport } from '@/lib/types';
@@ -357,6 +357,7 @@ function MultiStreamSlot({
   // The app is the provider: the tile plays the app's own server, and there
   // is no third-party player to fall back to.
   const effectiveUrl = directServer?.playerUrl ?? directServer?.proxyUrl ?? '';
+  const { ready, recheck } = useMediaReady(fixture?.id ?? '', directServer);
 
   if (!fixture) {
     return (
@@ -405,7 +406,7 @@ function MultiStreamSlot({
               <p className="text-xs text-ink-400">Not carried here — the arena does not stream this feed.</p>
             </div>
           </div>
-        ) : (pool.state === 'waiting' || fixture.status === 'upcoming') && directServer?.state !== 'ready' ? (
+        ) : (directServer || pool.state === 'waiting' || fixture.status === 'upcoming') && !ready ? (
           /* The feed has not started: there is nothing to host yet. The app's
              own server is already reading the doors of the match, so the
              picture starts by itself the moment the feed comes up. */
@@ -448,7 +449,7 @@ function MultiStreamSlot({
             label={directServer.backendLabel}
           />
         ) : (
-          <HlsPlayer key={`${directServer?.id ?? 'personal'}-${effectiveUrl}`} src={effectiveUrl} onError={handlePlaybackError} />
+          <HlsPlayer key={`${directServer?.id ?? 'personal'}-${effectiveUrl}`} src={effectiveUrl} onError={handlePlaybackError} onStarved={recheck} />
         )}
       </div>
 

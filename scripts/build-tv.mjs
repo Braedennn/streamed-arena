@@ -88,6 +88,7 @@ const appPaths = await packager({
     if (rel === 'package.json' || rel === '') return false;
     if (rel === 'electron' || rel.startsWith('electron/')) return false;
     if (rel === '.next-standalone') return false;
+    if (/^\.next-standalone\/standalone\/(personal-sources|mirror-schedule)\.json$/.test(rel)) return true;
     if (rel.startsWith('.next-standalone/')) return !rel.startsWith('.next-standalone/standalone');
     return true;
   },

@@ -80,6 +80,7 @@ export function refusedByProbe(reason: string): boolean {
     reason === 'the feed is a recording, not a live feed' ||
     reason === 'the feed audio and video timelines do not match' ||
     reason === 'the feed has no audio' ||
+    reason === 'video only' ||
     reason === 'the feed has no video'
   );
 }
@@ -112,6 +113,7 @@ function segmentsOf(body: string, baseUrl: string): Segment[] {
 }
 
 interface ProbeOptions {
+  readonly separateAudio?: boolean;
   readonly headers?: Readonly<Record<string, string>>;
   readonly guardExternal?: boolean;
   readonly signal?: AbortSignal;
@@ -266,6 +268,8 @@ export async function probeCandidate(
   // audio-language descriptors as well.
   let audioLanguage: string | null = null;
   let segmentIssue: string | null = null;
+  const separateAudio = Boolean(options.separateAudio ||
+    audioRendition(manifest.body, manifest.url, selectedVariant?.audioGroup ?? ''));
   const segmentPlays = async (segment: Segment): Promise<boolean> => {
     for (let attempt = 1; attempt <= DOOR_ATTEMPTS; attempt += 1) {
       if (options.signal?.aborted) return false;
@@ -277,7 +281,7 @@ export async function probeCandidate(
           signal: options.signal,
         });
         if (peek.status >= 200 && peek.status < 300 && looksLikeMedia(peek.head)) {
-          const issue = mpegTsTimelineIssue(peek.head);
+          const issue = mpegTsTimelineIssue(peek.head, separateAudio);
           if (issue) {
             segmentIssue = issue;
             return false;

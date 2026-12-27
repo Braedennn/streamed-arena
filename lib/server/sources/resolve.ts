@@ -126,6 +126,7 @@ export interface ResolvedSource {
    * again and again, and the game plays the moment the feed answers.
    */
   readonly unmeasured: boolean;
+  readonly videoOnly?: boolean;
 }
 
 /**
@@ -281,13 +282,21 @@ function providerCandidatesOf(
   // stations ("ESPN USA" or "TSN3"), while STRMfree names its feed after the
   // match; comparing across providers would discard STRMfree for not calling
   // itself ESPN. Each provider keeps its own fallback when no station matches.
-  const selected = [...new Set(feeds.map((candidate) => candidate.providerId))].flatMap((providerId) =>
-    preferNamedBroadcasts(
-      feeds.filter((candidate) => candidate.providerId === providerId),
+  const selected = [...new Set(feeds.map((candidate) => candidate.providerId))].flatMap((providerId) => {
+    const group = feeds.filter((candidate) => candidate.providerId === providerId);
+    const named = preferNamedBroadcasts(
+      group,
       networks,
       (candidate) => candidate.feed.title || candidate.event.title,
-    ),
-  );
+    );
+    // A station listed without a playlist must not hide playable alternatives
+    // from the same matched event. Probe resolved URLs before unopened pages.
+    const alternatives = group.filter((candidate) => !named.includes(candidate) &&
+      (!named.some((entry) => entry.feed.manifestUrl) ||
+        /\b(backup stream|sunday ticket|event (?:hd|sd) stream)\b/i.test(candidate.feed.title)));
+    return [...named, ...alternatives].sort((a, b) =>
+      Number(Boolean(b.feed.manifestUrl)) - Number(Boolean(a.feed.manifestUrl)));
+  });
 
   const foreignCommentaryStation = /\b(deportes|espanol|spanish|latino|latina|univision|telemundo|france|francais|brazil|brasil|portugal|portuguese|deutsch|german|italiano|italian|arabic|turkish|russian|polish|dutch|swedish|norwegian|danish|finnish|greek|japanese|korean|chinese)\b/i;
 
@@ -488,6 +497,7 @@ async function measure(
         try {
           const probe = await Promise.race([
             probeCandidate(candidate.manifestUrl, candidate.referers, {
+              separateAudio: Boolean(candidate.audio),
               headers: candidate.requestHeaders,
               guardExternal: candidate.guardExternal,
               signal: probeController.signal,
@@ -510,6 +520,12 @@ async function measure(
               .join(',')} ${debugAddress(candidate.manifestUrl)}`,
           );
           if (!probe.ok) {
+            // A silent picture can cover a pregame gap, but must never win
+            // the startup race or cancel discovery of a feed with audio.
+            if (probe.reason === 'video only' && !isFallback(candidate)) {
+              results.push({ ...unmeasuredOf(candidate), videoOnly: true, score: UNMEASURED_SCORE + 1 });
+              continue;
+            }
             // The door did not answer. A feed that is not on yet, a token
             // that has expired and an edge that is cold all look like this,
             // and none of them means the feed is not the match. The feed is

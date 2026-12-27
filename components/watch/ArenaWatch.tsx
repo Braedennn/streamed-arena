@@ -8,7 +8,7 @@ import { StreamSwitcher } from '@/components/arena/StreamSwitcher';
 import { GameStats } from '@/components/watch/GameStats';
 import { MatchLoadingBackdrop } from '@/components/media/MatchLoadingBackdrop';
 import { useCountdown } from '@/lib/hooks';
-import { isFresh, useServerPool } from '@/lib/servers';
+import { isFresh, useMediaReady, useServerPool } from '@/lib/servers';
 import { compactCountdown } from '@/lib/utils';
 import type { Fixture, ServerCandidate } from '@/lib/types';
 
@@ -59,19 +59,8 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
    * names it again. The player keeps its address and the picture stays.
    */
   const lastGoodServerRef = React.useRef<ServerCandidate | null>(null);
-  /**
-   * True once this match had media on the screen, for as long as it is open.
-   *
-   * The channel's own state moves between feeds - a token refresh, a door
-   * that went quiet, the look-up that follows - and the row reports what it
-   * is doing at that moment. None of that is a reason to tear the player
-   * down: the player holds its window, the app serves what it has, and the
-   * hunt for the next feed runs behind the same playlist.
-   */
-  const [everReady, setEverReady] = React.useState(false);
 
   React.useEffect(() => {
-    setEverReady(false);
     lastGoodServerRef.current = null;
     retriedRef.current = false;
     setFailedDirectIds([]);
@@ -116,9 +105,7 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
   }, [directServer]);
   const shownServer = directServer ?? lastGoodServerRef.current;
 
-  React.useEffect(() => {
-    if (shownServer?.state === 'ready') setEverReady(true);
-  }, [shownServer?.state]);
+  const { ready: serverHasMedia, recheck } = useMediaReady(fixture.id, shownServer);
 
   // A cached 'ready' row isn't evidence of recovery. Reset the failover
   // budget only after a player actually starts, without remounting it.
@@ -173,16 +160,12 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
   // The provider has not switched this match on yet: there is no media to
   // host, so the server list stays empty on purpose.
   const feedNotStarted = pool.state === 'waiting';
-  // The app's server has media once it has fetched its first segments - and
-  // it stays on the screen for the rest of the session: a channel that is
-  // moving between feeds is not a channel with nothing to serve.
-  const serverHasMedia = Boolean(shownServer) && (shownServer?.state === 'ready' || everReady);
   // The app does not carry this feed at all (see lib/broadcasters.ts). It is
   // not a failure and it will not change, so no player is started.
   const feedRefused = pool.state === 'refused';
   // The app is looking for a feed the provider has no video for right now.
   const feedMissing = pool.state === 'unknown';
-  const countdown = useCountdown(fixture.status === 'upcoming' ? fixture.date : null);
+  const countdown = useCountdown(fixture.date);
 
   // A dead feed must not end the session: walk to the next server the app
   // runs, and keep looking for one when there is none left.
@@ -237,11 +220,11 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
             /* The app does not carry this feed. Starting a third party's own
                player would only put a feed nobody asked for on the screen. */
             <StreamNotCarried />
-          ) : (feedNotStarted || fixture.status === 'upcoming') && !serverHasMedia ? (
+          ) : (feedNotStarted || !countdown.done || shownServer) && !serverHasMedia ? (
             /* The provider has not switched the feed on. Its own player would
                only load ads and an offline message, so the app says what is
                really going on and keeps checking for the feed. */
-            <StreamStartingSoon countdownLabel={compactCountdown(countdown)} status={fixture.status} />
+            <StreamStartingSoon countdownLabel={compactCountdown(countdown)} status={countdown.done ? 'live' : 'upcoming'} />
           ) : !shownServer ? (
             /* The app's server is looking for the feed. It hosts the match
                itself - there is no third-party player to fall back to. */
@@ -267,6 +250,7 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
               src={effectiveUrl}
               fixture={fixture}
               onError={handlePlaybackError}
+              onStarved={recheck}
               onPlaying={handlePlaying}
             />
           )}

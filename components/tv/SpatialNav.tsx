@@ -29,7 +29,7 @@ function remember(element: HTMLElement): void {
 
 export function tvGoBack(): void {
   if (window.history.length > 1) window.history.back();
-  else window.location.assign('/tv');
+  else window.location.assign(window.location.pathname.startsWith('/phone/') ? '/phone' : '/tv');
 }
 
 interface Spot {
