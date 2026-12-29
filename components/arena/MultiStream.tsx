@@ -356,8 +356,7 @@ function MultiStreamSlot({
 
   // The app is the provider: the tile plays the app's own server, and there
   // is no third-party player to fall back to.
-  const effectiveUrl = directServer?.playerUrl ?? directServer?.proxyUrl ?? '';
-  const { ready, recheck } = useMediaReady(fixture?.id ?? '', directServer);
+  const { ready, recheck, playbackUrl: effectiveUrl } = useMediaReady(fixture?.id ?? '', directServer);
 
   if (!fixture) {
     return (

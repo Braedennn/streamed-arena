@@ -336,6 +336,26 @@ export async function refreshUpstream(
   upstream?: ChannelUpstream | null,
   shouldCommit: () => boolean = () => true,
 ): Promise<ChannelUpstream | null> {
+  // Provider lookups can outlast the player's entire buffer. Ignore late
+  // answers once ingest has resumed or switched to a different source.
+  let active = true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      renewAddress(channel, upstream, () => active && shouldCommit()).catch(() => null),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 7_000); }),
+    ]);
+  } finally {
+    active = false;
+    clearTimeout(timer);
+  }
+}
+
+async function renewAddress(
+  channel: MediaChannel,
+  upstream: ChannelUpstream | null | undefined,
+  shouldCommit: () => boolean,
+): Promise<ChannelUpstream | null> {
   if (!shouldCommit()) return null;
   const current = upstream ?? currentUpstream(channel);
   if (!current) return null;

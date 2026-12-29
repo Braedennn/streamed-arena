@@ -105,7 +105,7 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
   }, [directServer]);
   const shownServer = directServer ?? lastGoodServerRef.current;
 
-  const { ready: serverHasMedia, recheck } = useMediaReady(fixture.id, shownServer);
+  const { ready: serverHasMedia, recheck, playbackUrl: effectiveUrl } = useMediaReady(fixture.id, shownServer);
 
   // A cached 'ready' row isn't evidence of recovery. Reset the failover
   // budget only after a player actually starts, without remounting it.
@@ -152,7 +152,6 @@ export function ArenaWatch({ fixture }: { fixture: Fixture }) {
     };
   }, [fixture.id]);
 
-  const effectiveUrl = shownServer?.playerUrl ?? shownServer?.proxyUrl ?? '';
   // While the app's own server is still starting, wait for it instead of
   // showing anything else - the app's server is the only player there is.
   const waitingForServers = pool.isLoading && !directServer && fixture.status !== 'upcoming';

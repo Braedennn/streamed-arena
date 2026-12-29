@@ -88,7 +88,9 @@ export function TvPlayer({ src, onError, onStarved, onPlaying, title, kicker, ga
     const native = (window as Window & {
       ArenaVideo?: { postMessage(message: string): void; onmessage: ((event: MessageEvent) => void) | null };
     }).ArenaVideo;
-    const channel = new URL(src, location.href).searchParams.get('channel');
+    const params = new URL(src, location.href).searchParams;
+    const channel = params.get('channel');
+    const since = params.get('since');
     if (native && channel && !useWebPlayer && /^[a-zA-Z0-9._-]{1,160}$/.test(channel)) {
       const stop = () => native.postMessage('stop');
       const timeout = window.setTimeout(() => setUseWebPlayer(true), 40_000);
@@ -98,10 +100,13 @@ export function TvPlayer({ src, onError, onStarved, onPlaying, title, kicker, ga
           hasPlayedRef.current = true;
           setStatus('playing');
           onPlayingRef.current?.();
-        } else if (data === 'fallback') setUseWebPlayer(true);
+        } else if (data === 'starved' && onStarved) {
+          window.clearTimeout(timeout);
+          onStarved();
+        } else if (data === 'fallback' || data === 'starved') setUseWebPlayer(true);
       };
       window.addEventListener('pagehide', stop);
-      native.postMessage(channel);
+      native.postMessage(since ? channel + '&since=' + since : channel);
       return () => {
         window.clearTimeout(timeout);
         window.removeEventListener('pagehide', stop);

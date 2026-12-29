@@ -44,6 +44,7 @@ export interface ParsedPlaylist {
 
 /** A segment the personal server holds. */
 export interface HeldSegment {
+  readonly heldAt?: number;
   readonly name: string;
   /**
    * The app's own number for the segment.
@@ -423,6 +424,7 @@ export function bestVariant(
 }
 
 export interface LocalPlaylistOptions {
+  readonly videoTimeline?: HeldSegment;
   readonly channelId: string;
   readonly mediaSequence: number;
   readonly targetDuration: number;
@@ -459,6 +461,7 @@ function generationOf(segment: HeldSegment): number {
 }
 
 export interface LocalMasterPlaylistOptions {
+  readonly since?: number;
   readonly channelId: string;
   readonly audioChannelId: string;
   readonly audio: PlaylistAudio;
@@ -468,8 +471,9 @@ export interface LocalMasterPlaylistOptions {
 /** A local master playlist joining a video and its separately cached audio. */
 export function buildLocalMasterPlaylist(options: LocalMasterPlaylistOptions): string {
   const quote = (value: string) => value.replace(/["\r\n]/g, '');
-  const audioUrl = `/api/media/manifest?channel=${encodeURIComponent(options.audioChannelId)}`;
-  const videoUrl = `/api/media/manifest?channel=${encodeURIComponent(options.channelId)}&media=1`;
+  const suffix = options.since ? '&since=' + options.since : '';
+  const audioUrl = `/api/media/manifest?channel=${encodeURIComponent(options.audioChannelId)}${suffix}`;
+  const videoUrl = `/api/media/manifest?channel=${encodeURIComponent(options.channelId)}&media=1${suffix}`;
   const language = options.audio.language ? `,LANGUAGE="${quote(options.audio.language)}"` : '';
   const channels = options.audio.channels ? `,CHANNELS="${quote(options.audio.channels)}"` : '';
   return [
@@ -507,9 +511,12 @@ export function buildLocalPlaylist(options: LocalPlaylistOptions): string {
 
   const firstGeneration = first ? generationOf(first) : 0;
   const crossesGeneration = options.segments.some((segment) => generationOf(segment) !== firstGeneration);
-  if (firstGeneration > 0 || crossesGeneration) {
+  // A separate audio rendition can keep its URL through a video failover.
+  // The decoder still needs matching discontinuity numbers on both tracks.
+  const timeline = options.videoTimeline ? generationOf(options.videoTimeline) : firstGeneration;
+  if (timeline > 0 || crossesGeneration) {
     // Keep discontinuity numbering stable as older feeds leave the window.
-    lines.push(`#EXT-X-DISCONTINUITY-SEQUENCE:${firstGeneration}`);
+    lines.push(`#EXT-X-DISCONTINUITY-SEQUENCE:${timeline}`);
   }
 
   if (options.initName) {

@@ -89,13 +89,15 @@ export function useMediaReady(key: string, server: ServerCandidate | null) {
   const channel = server?.playerUrl ? undefined : server?.channelId;
   const [readyUrl, setReadyUrl] = React.useState('');
   const [bufferSeconds, setBufferSeconds] = React.useState(0);
-  const [retryAt, setRetryAt] = React.useState(0);
+  const [retry, setRetry] = React.useState({ channel, at: 0 });
+  const retryAt = retry.channel === channel ? retry.at : 0;
+  const suffix = retryAt ? '&since=' + retryAt : '';
   const recheck = React.useCallback(() => {
     setReadyUrl('');
-    setRetryAt(Date.now());
-  }, []);
+    setRetry({ channel, at: Date.now() });
+  }, [channel]);
   const url = channel && key
-    ? '/api/media/subscribe?' + new URLSearchParams({ key, channel })
+    ? '/api/media/subscribe?' + new URLSearchParams({ key, channel }) + suffix
     : '';
   React.useEffect(() => {
     setReadyUrl('');
@@ -128,7 +130,8 @@ export function useMediaReady(key: string, server: ServerCandidate | null) {
     };
   }, [url, retryAt]);
   const ready = url ? readyUrl === url : Boolean(server && (server.playerUrl || server.state === 'ready'));
-  return { ready, bufferSeconds, recheck: url ? recheck : undefined };
+  const playbackUrl = server?.playerUrl ?? (server?.proxyUrl ? server.proxyUrl + suffix : '');
+  return { ready, bufferSeconds, playbackUrl, recheck: url ? recheck : undefined };
 }
 
 export function useServerPool(streamKey: string | null, enabled = true): ServerPool {

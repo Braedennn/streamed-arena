@@ -185,8 +185,7 @@ function TvWatchInner() {
 
   const candidate = server?.state === 'error' ? null : server;
   const shown = candidate ?? lastGoodRef.current;
-  const { ready: hasMedia, bufferSeconds, recheck } = useMediaReady(key, shown);
-  const url = shown?.proxyUrl ?? '';
+  const { ready: hasMedia, bufferSeconds, recheck, playbackUrl: url } = useMediaReady(key, shown);
   const title = boardRow?.title || shown?.backendLabel || '';
   const kickoff = boardRow?.kickoff ?? 0;
   const isUpcoming = kickoff > now;

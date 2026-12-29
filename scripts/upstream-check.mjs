@@ -282,6 +282,7 @@ try {
         if (url === alternateAudioManifest) {
           return { status: 200, headers: {}, body: livePlaylist('https://audio.test/', 700, 3) };
         }
+        if (url === 'https://stuck.test/index.m3u8') return { status: 503, headers: {}, body: '' };
         throw new Error(`unexpected playlist: ${url}`);
       },
       upstreamBuffer: async (url, options) => {
@@ -321,7 +322,7 @@ try {
     },
     '@/lib/server/media/channels': channels,
     '@/lib/server/media/upstream': {
-      refreshUpstream: async () => null,
+      refreshUpstream: async (channel, entry) => channel.streamKey === 'failed-renewal' ? entry : null,
       tokenExpiryMs: () => null,
       rescueMatch: async () => {
         rescueCalls += 1;
@@ -331,7 +332,12 @@ try {
         activeRescues -= 1;
         return null;
       },
-      rotateUpstream: () => {
+      rotateUpstream: (channel) => {
+        if (channel.streamKey === 'failed-renewal') {
+          channel.upstreamIndex++;
+          channels.newGeneration(channel);
+          return true;
+        }
         throw new Error('the successful replacement must not rotate again');
       },
     },
@@ -343,6 +349,20 @@ try {
     },
     '@/lib/server/media/ad': { advertisementReason: () => null },
   });
+  const stuck = channels.ensureChannel({
+    streamKey: 'failed-renewal', slot: 'match', quality: '720p',
+    upstreams: [
+      { serverId: 'stuck', manifestUrl: 'https://stuck.test/index.m3u8', referers: [''], personal: false },
+      { serverId: 'backup', manifestUrl: newManifest, referers: [''], personal: false },
+    ],
+  });
+  stuck.lastSegmentAt = Date.now();
+  await ingest.ingestOnce(stuck);
+  await ingest.ingestOnce(stuck);
+  assert.equal(stuck.upstreamIndex, 0, 'allow one renewal on a previously working playlist');
+  await ingest.ingestOnce(stuck);
+  assert.equal(stuck.upstreamIndex, 1, 'an unchanged dead URL cannot reset the failure count forever');
+
   const channel = channels.ensureChannel({
     streamKey: 'stale-ingest-check',
     slot: 'match',
@@ -435,6 +455,29 @@ try {
     .map((segment) => segment.sequence);
   assert.equal(Math.min(...replacementSequences), 101, 'the first nonempty replacement continues after the played prefix');
   assert.equal(Math.max(...replacementSequences), 120, 'the replacement receives one contiguous application sequence range');
+
+  const overlap = channels.ensureChannel({
+    streamKey: 'overlap-check', slot: 'match', quality: '720p',
+    upstreams: [{ serverId: 'new', manifestUrl: newManifest, referers: [''], personal: false, fixed: true }],
+  });
+  const stamp = Date.now() - 30_000;
+  channels.holdSegment(overlap, {
+    name: '50-0-old.ts', sequence: 50, duration: 6, uri: 'https://old.test/50.ts',
+    programDateTime: new Date(stamp + 6_000).toISOString(), publishedAtMs: null, bytes: 188,
+  });
+  channels.newGeneration(overlap);
+  const stamped = (count) => livePlaylist('https://new.test/', 200, count)
+    .replace('#EXTINF:', `#EXT-X-PROGRAM-DATE-TIME:${new Date(stamp).toISOString()}\n#EXTINF:`);
+  replacementBody = stamped(2);
+  await ingest.ingestOnce(overlap);
+  assert.equal(overlap.baseGeneration, 0, 'a replacement containing only old footage stays unpublished');
+  replacementBody = stamped(5);
+  await ingest.ingestOnce(overlap);
+  await waitUntil(() => overlap.lastAppSequence >= 53, 'new footage arrives after the overlap');
+  await ingest.ingestOnce(overlap);
+  assert.equal(overlap.segments.size, 4, 'the next poll cannot reinsert old footage');
+  assert.equal([...overlap.segments.values()].find(s => s.sequence === 51)?.uri, 'https://new.test/202.ts');
+  replacementBody = livePlaylist('https://new.test/', 200);
 
   const audioParent = channels.ensureChannel({
     streamKey: 'alternate-audio-check',

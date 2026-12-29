@@ -16,7 +16,7 @@
 // POST   /api/media/subscribe?key=<stream_key>[&warm=2][&session=<name>]
 // DELETE /api/media/subscribe?key=<stream_key>[&session=<name>]
 
-import { channelIdFor, channelsForStream, getChannel, publishableWindow, touchChannel } from '@/lib/server/media/channels';
+import { channelIdFor, channelsForStream, getChannel, playbackWindow, touchChannel } from '@/lib/server/media/channels';
 import { ensureIngest, stopIngest } from '@/lib/server/media/ingest';
 import { resolvePersonalPool } from '@/lib/server/media/pool';
 import { addWatcher, removeWatcher, watcherCount } from '@/lib/server/media/watchers';
@@ -51,7 +51,7 @@ export async function POST(request: Request) {
     const available = (track: typeof channel) => {
       if (!track || !track.lastSegmentAt ||
         Date.now() - track.lastSegmentAt >= Math.max(45_000, track.targetDuration * 4_000)) return 0;
-      return publishableWindow(track).reduce((sum, entry) => sum + entry.segment.duration, 0);
+      return playbackWindow(track, Number(searchParams.get('since'))).reduce((sum, entry) => sum + entry.segment.duration, 0);
     };
     const audio = channel.audio && getChannel(channel.audio.channelId);
     const videoSeconds = available(channel);

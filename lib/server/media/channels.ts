@@ -111,6 +111,7 @@ export interface MediaChannel {
   mediaUri: string | null;
   /** The locally cached alternate audio paired with this video, if any. */
   audio: { channelId: string; rendition: PlaylistAudio } | null;
+  videoChannelId?: string;
   state: ChannelState;
   mediaSequence: number;
   targetDuration: number;
@@ -230,6 +231,7 @@ export interface MediaChannel {
    * player sees a cut when the app moves to another feed, not a jump.
    */
   sequenceBase: number;
+  generationFloor: number;
   /** The generation the offset belongs to. */
   baseGeneration: number;
   /** The highest number the app has handed out so far. */
@@ -409,6 +411,7 @@ export function ensureChannel(options: {
     rejected: new Set<string>(),
     generation: 0,
     sequenceBase: 0,
+    generationFloor: 0,
     baseGeneration: 0,
     lastAppSequence: -1,
     lastSegmentAt: 0,
@@ -559,6 +562,8 @@ export function currentUpstream(channel: MediaChannel): ChannelUpstream | null {
  * belongs to the old address as well, so it is forgotten and opened again.
  */
 export function newGeneration(channel: MediaChannel): void {
+  channel.generationFloor = channel.lastAppSequence + 1;
+  channel.failures = 0;
   channel.generation += 1;
   channel.baseGeneration = channel.generation - 1;
   channel.mediaUri = null;
@@ -821,7 +826,7 @@ export function holdSegment(channel: MediaChannel, segment: HeldSegment): void {
       return left - right;
     });
   }
-  channel.segments.set(segment.name, segment);
+  channel.segments.set(segment.name, { ...segment, heldAt: channel.segments.get(segment.name)?.heldAt ?? Date.now() });
   // The app's own numbering follows what it holds: the next feed the channel
   // reads continues after the last segment of this one. Downloading another
   // filename for a sequence already held is not live-edge progress and must
@@ -912,6 +917,16 @@ function longestRun(held: readonly HeldSegment[]): HeldSegment[] {
 export interface PublishedSegment {
   readonly segment: HeldSegment;
   readonly appSequence: number;
+}
+
+// Recovery is per player. Keep the existing window for other viewers, and
+// take only a continuous suffix so out-of-order downloads cannot create gaps.
+export function playbackWindow(channel: MediaChannel, since: number): PublishedSegment[] {
+  const window = publishableWindow(channel);
+  if (!Number.isSafeInteger(since) || since <= 0) return window;
+  let start = window.length;
+  while (start && (window[start - 1]?.segment.heldAt ?? 0) > since) start--;
+  return window.slice(start);
 }
 
 export function publishableWindow(channel: MediaChannel): PublishedSegment[] {

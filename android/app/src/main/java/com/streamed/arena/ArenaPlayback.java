@@ -38,6 +38,7 @@ final class ArenaPlayback {
     private long lastProgress;
     private int lastFrames;
     private int restarts;
+    private boolean rendered;
 
     ArenaPlayback(MainActivity activity, WebView web) {
         this.activity = activity;
@@ -49,7 +50,7 @@ final class ArenaPlayback {
                 String data = message.getData();
                 if ("stop".equals(data)) {
                     close();
-                } else if (data != null && data.matches("[a-zA-Z0-9._-]{1,160}") &&
+                } else if (data != null && data.matches("[a-zA-Z0-9._-]{1,160}(&since=[0-9]{1,15})?") &&
                         sender.getUrl() != null && sender.getUrl().startsWith(WATCH)) {
                     close();
                     reply = proxy;
@@ -80,6 +81,7 @@ final class ArenaPlayback {
         view.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
         activity.addContentView(view, new ViewGroup.LayoutParams(-1, -1));
         viewerPaused = false;
+        rendered = false;
         lastFrames = restarts = 0;
         lastProgress = SystemClock.elapsedRealtime();
         player = new ExoPlayer.Builder(activity)
@@ -96,6 +98,7 @@ final class ArenaPlayback {
                 recover();
             }
             @Override public void onRenderedFirstFrame() {
+                rendered = true;
                 if (reply != null) reply.postMessage("playing");
             }
         });
@@ -131,12 +134,18 @@ final class ArenaPlayback {
 
     private void recover() {
         if (player == null) return;
+        // Seeking to the live default on a stuck playlist replays the same
+        // short window. Reopen only after the server has collected new media.
+        if (rendered) {
+            if (reply != null) reply.postMessage("starved");
+            close();
+            return;
+        }
         if (++restarts > 2) {
             fallback();
             return;
         }
         lastProgress = SystemClock.elapsedRealtime();
-        player.seekToDefaultPosition();
         player.prepare();
     }
 

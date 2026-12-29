@@ -13,7 +13,7 @@ import {
   getChannel,
   INITIAL_PUBLISHED_SEGMENTS,
   parseChannelId,
-  publishableWindow,
+  playbackWindow,
   touchChannel,
 } from '@/lib/server/media/channels';
 import { ensureIngest } from '@/lib/server/media/ingest';
@@ -71,7 +71,8 @@ export async function GET(request: Request) {
   // is the price of the server being the provider: the media has to be on
   // the disk before it can be served.
   const deadline = Date.now() + WARMUP_WAIT_MS;
-  let window = publishableWindow(channel);
+  const since = Number(searchParams.get('since')) || 0;
+  let window = playbackWindow(channel, since);
   // Only the first playlist waits for a reserve. An established player needs
   // every reload answered promptly; holding its reload for eight seconds to
   // refill a short window would create the stall this warmup is preventing.
@@ -81,7 +82,7 @@ export async function GET(request: Request) {
     Date.now() < deadline
   ) {
     await sleep(POLL_MS);
-    window = publishableWindow(channel);
+    window = playbackWindow(channel, since);
   }
 
   if (window.length === 0) {
@@ -106,6 +107,7 @@ export async function GET(request: Request) {
     const bytes = window.reduce((total, entry) => total + entry.segment.bytes, 0);
     const seconds = window.reduce((total, entry) => total + entry.segment.duration, 0);
     const playlist = buildLocalMasterPlaylist({
+      since,
       channelId: channel.id,
       audioChannelId: channel.audio.channelId,
       audio: channel.audio.rendition,
@@ -122,7 +124,9 @@ export async function GET(request: Request) {
   }
 
   // The app's own numbering: continuous even when the upstream's jumps.
+  const video = channel.videoChannelId && getChannel(channel.videoChannelId);
   const playlist = buildLocalPlaylist({
+    videoTimeline: video ? playbackWindow(video, since)[0]?.segment : undefined,
     channelId: channel.id,
     mediaSequence: channel.mediaSequence,
     targetDuration: channel.targetDuration,

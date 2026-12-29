@@ -565,6 +565,7 @@ function syncAudio(
     upstreams: [door],
   });
   replaceUpstream(audio, 'audio', door);
+  audio.videoChannelId = channel.id;
   // This internal channel has exactly one legitimate door. In particular it
   // must never rescue itself into the parent's master playlist or another
   // match source after a transient audio failure.
@@ -688,9 +689,17 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
     // matters. A door that *has* played is given a few tries and then a fresh
     // address - a feed that dies in the middle of a game is a cut, not the
     // end of the game.
-    const played = hasPlayed(channel);
+    const played = channel.lastSegmentAt > 0;
     const unresolved = !upstream.manifestUrl;
-    if (unresolved || !played || channel.failures >= 3) {
+    const attempts = played ? 2 : 1;
+    // A renewed URL is only an attempt. If that read fails too, move on
+    // instead of renewing the same dead playlist indefinitely.
+    if (!unresolved && channel.failures > attempts && channel.upstreams.length > 1) {
+      if (!rotateUpstream(channel, true)) channel.state = 'warming';
+      channel.failures = 0;
+      return;
+    }
+    if (unresolved || channel.failures >= attempts) {
       const refreshed = await refreshUpstream(
         channel,
         upstream,
@@ -698,7 +707,7 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
       );
       if (downloads.cancelled) return;
       if (refreshed && refreshed.manifestUrl) {
-        channel.failures = 0;
+        if (currentUpstream(channel)?.serverId === serverId) channel.failures = unresolved ? 0 : attempts;
       } else {
         if (!readingCurrent(channel, serverId, generation, downloads)) return;
         // The door already had its retries and its renewal attempt failed:
@@ -787,6 +796,22 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
    * when the app moves to another feed - not a jump, and not a re-buffer.
    */
   const isNewAddress = channel.baseGeneration !== channel.generation;
+  if (isNewAddress && channel.lastAppSequence >= 0) {
+    // A replacement often includes the tail of the previous broadcast.
+    // Drop overlapping footage before assigning fresh local numbers.
+    const last = [...channel.segments.values()].find(s => s.sequence === channel.lastAppSequence);
+    const stamp = last?.programDateTime ? Date.parse(last.programDateTime) : NaN;
+    if (last && Number.isFinite(stamp)) {
+      const cutoff = stamp + last.duration * 1000 - 250;
+      const first = parsed.segments.findIndex(s => !s.programDateTime || !(Date.parse(s.programDateTime) < cutoff));
+      if (first < 0) {
+        channel.lastError = 'replacement has no newer footage';
+        if (Date.now() - channel.readingSince > STALL_MS) rotateUpstream(channel, true);
+        return;
+      }
+      if (first > 0) parsed = { ...parsed, mediaSequence: parsed.mediaSequence + first, segments: parsed.segments.slice(first) };
+    }
+  }
   if (isNewAddress && parsed.segments.length > 0) {
     channel.sequenceBase = channel.lastAppSequence + 1 - parsed.mediaSequence;
     channel.baseGeneration = channel.generation;
@@ -950,7 +975,8 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
   // missing segment is the one the player will need next, and the newest one
   // is often not downloadable yet - chasing it first would spend the fetch
   // slots on segments the player is not asking for.
-  const wanted = parsed.segments.slice(-settings.prefetchDepth);
+  // Later reloads can still list the overlap trimmed on the first pass.
+  const wanted = parsed.segments.slice(-settings.prefetchDepth).filter(s => s.sequence >= channel.generationFloor);
   const missing = wanted.filter((segment) => !channel.segments.has(segment.name));
 
   if (missing.length > 0) {

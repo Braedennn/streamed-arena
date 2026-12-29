@@ -26,6 +26,7 @@ import {
   MAX_PUBLISHED_SEGMENTS,
   newGeneration,
   preferBest,
+  playbackWindow,
   publishableWindow,
   retainedSegmentNames,
 } from '../lib/server/media/channels.ts';
@@ -450,6 +451,15 @@ const switchedPlaylist = buildLocalPlaylist({
   appSequences: [0, 1],
 });
 assert.equal((switchedPlaylist.match(/#EXT-X-DISCONTINUITY\n/g) ?? []).length, 1, 'a real feed change has one decoder discontinuity');
+const alternateAfterSwitch = buildLocalPlaylist({
+  channelId: 'quality-check-audio',
+  mediaSequence: 5,
+  targetDuration: 4,
+  segments: [heldSegment(5), heldSegment(6)],
+  videoTimeline: { ...heldSegment(5), name: '5-2-segment.ts' },
+});
+assert.match(alternateAfterSwitch, /#EXT-X-DISCONTINUITY-SEQUENCE:2\n/,
+  'audio follows video discontinuity numbering even if its own source never switched');
 
 for (const count of [0, 1, 2, 3, 19, 20]) {
   const channel = ensureChannel({ streamKey: `startup-count-${count}`, slot: 'match', quality: '1080p' });
@@ -508,6 +518,10 @@ assert.deepEqual(coldDuplicateWindow.map((entry) => entry.appSequence), [0, 1, 2
 const playedDuplicates = ensureChannel({ streamKey: 'played-duplicate-window-check', slot: 'match', quality: '1080p' });
 for (const sequence of [5, 6, 7]) holdSegment(playedDuplicates, heldSegment(sequence));
 const playedPrefix = publishableWindow(playedDuplicates).map((entry) => entry.segment.name);
+const cutoff = Date.now();
+assert.equal(playbackWindow(playedDuplicates, cutoff).length, 0, 'a stuck playlist cannot restart at its old beginning');
+assert.equal(playbackWindow(playedDuplicates, 0).length, 3, 'other viewers retain their original window');
+await new Promise(resolve => setTimeout(resolve, 5));
 playedDuplicates.lastSegmentAt = 1_234;
 holdSegment(playedDuplicates, { ...heldSegment(6), name: '6-0-renamed.ts' });
 assert.equal(playedDuplicates.lastSegmentAt, 1_234, 'a duplicate download does not refresh the live-edge stall clock');
@@ -516,6 +530,8 @@ const preserved = publishableWindow(playedDuplicates);
 assert.deepEqual(preserved.map((entry) => entry.segment.name), playedPrefix, 'duplicates never replace the prefix already shown to the player');
 assert.deepEqual(preserved.map((entry) => entry.appSequence), [0, 1, 2], 'the played prefix is not renumbered');
 holdSegment(playedDuplicates, heldSegment(8));
+assert.deepEqual(playbackWindow(playedDuplicates, cutoff).map(entry => entry.appSequence), [3],
+  'recovery starts at the first new segment and retains HLS numbering');
 assert.ok(playedDuplicates.lastSegmentAt > 1_234, 'a genuinely newer live edge restarts the stall clock');
 for (const sequence of [10, 11, 12]) {
   holdSegment(playedDuplicates, { ...heldSegment(sequence), name: `${sequence}-0-segment.ts` });
