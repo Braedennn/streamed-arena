@@ -13,7 +13,7 @@ test "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = com.streame
 test -f "$app/public/nodejs-project/.next-standalone/server/app/phone.html"
 test -f "$app/public/nodejs-project/phone.flag"
 test -f "$app/Frameworks/NodeMobile.framework/NodeMobile"
-lipo -verify_arch arm64 "$app/App"
+lipo "$app/App" -verify_arch arm64
 if find "$app" \( -name personal-sources.json -o -name mirror-schedule.json -o -name '.env*' -o -name '*.p12' -o -name '*.node' \) | grep .; then
   echo "Unexpected local data or native build files" >&2
   exit 1

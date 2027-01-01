@@ -7,7 +7,7 @@ xcodebuild -quiet -project ios/App/App.xcodeproj -scheme App -configuration Rele
   -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$out" \
   ONLY_ACTIVE_ARCH=YES ARCHS=arm64 build
 xcrun simctl install "$device" "$out/Build/Products/Release-iphonesimulator/App.app"
-xcrun simctl launch "$device" com.streamed.arena
+xcrun simctl launch --stdout="$RUNNER_TEMP/arena.out" --stderr="$RUNNER_TEMP/arena.err" "$device" com.streamed.arena
 for attempt in {1..45}; do
   if curl -fs --max-time 4 http://127.0.0.1:3002/phone | grep 'Search teams or leagues' >/dev/null; then
     sleep 10
@@ -17,5 +17,6 @@ for attempt in {1..45}; do
   sleep 2
 done
 xcrun simctl io "$device" screenshot "$RUNNER_TEMP/iphone.png"
+tail -60 "$RUNNER_TEMP/arena.err" "$RUNNER_TEMP/arena.out" || true
 xcrun simctl spawn "$device" log show --last 2m --predicate 'process == "App"' | tail -80
 exit 1
