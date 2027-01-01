@@ -1,0 +1,40 @@
+name: iOS build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'ios/**'
+      - 'scripts/build-ios.mjs'
+      - '.github/workflows/ios.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  iphone:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: node scripts/build-ios.mjs
+      - name: Build and inspect unsigned iPhone app
+        run: bash ios/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Streamed-Arena-iPhone
+          path: release/Streamed-Arena-iPhone.ipa
+          if-no-files-found: error
+          compression-level: 0
+      - name: Check app startup on iPhone simulator
+        run: bash ios/simulator.sh
