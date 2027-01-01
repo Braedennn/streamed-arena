@@ -38,3 +38,8 @@ jobs:
           compression-level: 0
       - name: Check app startup on iPhone simulator
         run: bash ios/simulator.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iPhone-simulator
+          path: ${{ runner.temp }}/iphone.png

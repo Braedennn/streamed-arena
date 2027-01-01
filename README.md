@@ -496,14 +496,13 @@ once for permission to install apps from Streamed Arena, and confirms each updat
 
 ## iOS (sideload)
 
-There is no App Store build. `.github/workflows/ios.yml` builds an **unsigned** `.ipa` on a GitHub
-macOS runner (Actions tab -> "iOS build" -> Run workflow, or any push to `main`); download it from
-the run's Artifacts, unzip, and install it with a sideloading tool (iloader "Import IPA", SideStore,
-AltStore), which signs it with your own Apple ID.
+Download `Streamed-Arena-iPhone.ipa` from GitHub Releases. This unsigned build requires iOS 16 or later.
+Sign it with your own Apple ID using a sideloading tool such as AltStore or SideStore.
 
-The iOS app is the static export (`BUILD_MOBILE=1`) wrapped with Capacitor (`ios/`). uBlock Origin
-only exists in the desktop app; on iOS a native shield in `ios/App/App/SceneDelegate.swift` drops
-popups and whole-page redirects fired from stream embeds. Ads drawn inside an embed still show.
+The iPhone app runs the phone board and media server on the device. WebKit handles native HLS
+playback, fullscreen controls and AirPlay. The iOS build workflow runs on macOS and produces
+an unsigned device archive. To build locally on a Mac with Xcode, run `npm ci` and
+`node scripts/build-ios.mjs`, then `RUNNER_TEMP="$(mktemp -d)" bash ios/package.sh`.
 
 ## Pages
 

@@ -1,8 +1,9 @@
 // Builds the Android TV and phone apps with their on-device Node server.
 import { execFileSync, execSync } from 'node:child_process';
+import { stageMobileServer } from './mobile-server.mjs';
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, sep } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -41,33 +42,7 @@ execFileSync(process.execPath, [join(root, 'scripts', 'build-tv.mjs'), '--server
   stdio: 'inherit',
 });
 
-const standalone = join(root, '.next-standalone', 'standalone');
-const mobileDir = join(root, '.next-mobile');
-const nodeProject = join(mobileDir, 'nodejs-project');
-rmSync(mobileDir, { recursive: true, force: true });
-mkdirSync(nodeProject, { recursive: true });
-
-cpSync(standalone, nodeProject, {
-  recursive: true,
-  filter: (source) => {
-    const relative = source.slice(standalone.length).replaceAll(sep, '/');
-    if (relative === '/personal-sources.json' || relative === '/mirror-schedule.json') return false;
-    if (relative.startsWith('/electron')) return false;
-    if (relative.startsWith('/node_modules/@img')) return false;
-    if (relative.startsWith('/node_modules/sharp')) return false;
-    if (relative.startsWith('/node_modules/@next/swc-')) return false;
-    return true;
-  },
-});
-copyFileSync(join(android, 'server', 'bootstrap.cjs'), join(nodeProject, 'bootstrap.cjs'));
-const manifestPath = join(nodeProject, 'package.json');
-const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-manifest.main = 'bootstrap.cjs';
-writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-
-const publicDir = join(root, 'public');
-if (existsSync(publicDir)) cpSync(publicDir, join(nodeProject, 'public'), { recursive: true });
-copyFileSync(join(android, 'server', 'loading.html'), join(mobileDir, 'index.html'));
+const mobileDir = stageMobileServer(root);
 
 // Capacitor copies the loading page to assets/public and the complete server
 // to assets/public/nodejs-project, where its Node plugin expects to find it.

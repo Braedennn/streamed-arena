@@ -48,25 +48,28 @@ class ArenaViewController: CAPBridgeViewController {
         }
     }
 
-    // Next.js exports every page as <route>/index.html. Capacitor's default
-    // router answers any extension-less path with the root index.html, so a
-    // reload on /watch/ (iOS restarts web content after backgrounding) would
-    // come back as the home page.
-    override func router() -> Router {
-        return StaticExportRouter()
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        webView?.scrollView.contentInsetAdjustmentBehavior = .never
+        waitForBoard()
     }
-}
 
-struct StaticExportRouter: Router {
-    var basePath: String = ""
-
-    func route(for path: String) -> String {
-        if !URL(fileURLWithPath: path).pathExtension.isEmpty {
-            return basePath + path
-        }
-        let directory = path.hasSuffix("/") ? path : path + "/"
-        let page = basePath + directory + "index.html"
-        return FileManager.default.fileExists(atPath: page) ? page : basePath + "/index.html"
+    // Check from native code so the launch page needs no cross-origin access.
+    private func waitForBoard() {
+        let url = URL(string: "http://127.0.0.1:3002/phone")!
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+            let ready = (response as? HTTPURLResponse)?.statusCode == 200 &&
+                data.flatMap { String(data: $0, encoding: .utf8) }?.contains("Streamed Arena") == true
+            DispatchQueue.main.asyncAfter(deadline: .now() + (ready ? 0 : 0.6)) {
+                guard let self else { return }
+                if ready {
+                    self.webView?.evaluateJavaScript("window.location.replace('http://127.0.0.1:3002/phone')")
+                } else {
+                    self.waitForBoard()
+                }
+            }
+        }.resume()
     }
 }
 
@@ -83,6 +86,9 @@ class AdShieldPlugin: CAPInstancePlugin, CAPBridgedPlugin {
         }
         // No target frame means a new window; a main-frame target is the app page itself.
         let topLevel = navigationAction.targetFrame?.isMainFrame ?? true
+        if url.scheme == "http", url.host == "127.0.0.1", url.port == 3002 {
+            return NSNumber(value: false)
+        }
         let target = url.absoluteString
         let insideApp = target.hasPrefix(config.serverURL.absoluteString)
             || target.hasPrefix(config.localURL.absoluteString)

@@ -4,6 +4,7 @@ import * as React from 'react';
 import { Suspense } from 'react';
 import { usePathname, useSearchParams } from 'next/navigation';
 import { AlertCircle, ArrowLeft, Loader2, RotateCcw } from 'lucide-react';
+import { IPhonePlayer } from '@/components/tv/IPhonePlayer';
 import { TvPlayer } from '@/components/tv/TvPlayer';
 import { TvMatchBackdrop } from '@/components/tv/TvMatchBackdrop';
 import type { TvGame } from '@/components/tv/TvGameCard';
@@ -130,6 +131,8 @@ function WatchMessage({
 
 function TvWatchInner() {
   const params = useSearchParams();
+  const [iphone, setIphone] = React.useState(false);
+  React.useEffect(() => { setIphone(navigator.userAgent.includes('ArenaIOS')); }, []);
   const key = params.get('id') ?? '';
   const pool = useServerPool(key || null);
   const { games } = useTvBoard();
@@ -230,6 +233,7 @@ function TvWatchInner() {
     );
   }
 
+  if (iphone) return <IPhonePlayer src={url} title={title} onStarved={recheck} />;
   return (
     <div className="relative min-h-[100dvh] w-full bg-black">
       <TvPlayer
