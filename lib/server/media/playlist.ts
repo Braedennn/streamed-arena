@@ -326,6 +326,30 @@ export function isAmericanFootball(...values: readonly (string | null | undefine
   );
 }
 
+/** The game ID carries the league even when the station only lists a market. */
+export function requiresEnglish(...values: readonly (string | null | undefined)[]): boolean {
+  return isAmericanFootball(...values) || /(?:^|[^a-z])w?nba(?:[^a-z]|$)/i.test(values.join(' '));
+}
+
+export function foreignStation(title: string): boolean {
+  const name = normalizeAudioText(title);
+  if (/\b(english|ingles)\b/.test(name)) return false;
+  return /\b(deportes|espanol|spanish|latino|latina|univision|telemundo|france|french|francais|brazil|brasil|portugal|portuguese|deutsch|german|italiano|italian|arabic|turkish|russian|polish|dutch|swedish|norwegian|danish|finnish|greek|japanese|korean|chinese|israel|hebrew|serbia|poland|greece|baloncesto|tudn)\b/.test(name) ||
+    /\b(?:sky sport (?:basket|uno) it|nova sport \d+ cz|eurosport \d+ dk)\b/.test(name);
+}
+
+/** Unknown language tags are common on US feeds and are not evidence against them. */
+export function nonEnglishLanguage(language?: string | null): boolean {
+  const code = language?.trim().toLowerCase().split(/[-_]/)[0] ?? '';
+  if (!code || ['en', 'eng', 'english', 'und', 'zxx', 'mul', 'mis', 'unk'].includes(code)) return false;
+  return /^[a-z]{2,3}$/.test(code) || foreignStation(code);
+}
+
+export function nonEnglishAudio(track: Pick<PlaylistAudio, 'name' | 'language'>): boolean {
+  if (nonEnglishLanguage(track.language)) return true;
+  return !isEnglishAudio(track) && (isSpanishAudio(track) || foreignStation(track.name));
+}
+
 function isEnglishAudio(rendition: Pick<PlaylistAudio, 'name' | 'language'>): boolean {
   const language = rendition.language?.trim().toLowerCase() ?? '';
   if (/^(en|eng)(?:[-_]|$)/.test(language) || language === 'english') return true;
@@ -337,8 +361,8 @@ function isEnglishAudio(rendition: Pick<PlaylistAudio, 'name' | 'language'>): bo
  * Picks the external audio track paired with a video variant.
  *
  * Providers frequently mark a Spanish commentary rendition as DEFAULT=YES or
- * list it first. Prefer an explicit English track, then any non-Spanish
- * default, and keep Spanish as the last resort.
+ * list it first. Prefer an explicit English track, then an unlabelled
+ * default, before falling back to other languages.
  */
 export function audioRendition(
   body: string,
@@ -359,8 +383,8 @@ export function audioRendition(
     const name = attribute(line, 'NAME') ?? 'Audio';
     const language = attribute(line, 'LANGUAGE') ?? undefined;
     let score = 0;
-    if (isSpanishAudio({ name, language })) score -= 1_000;
-    if (isEnglishAudio({ name, language })) score += 1_000;
+    if (nonEnglishAudio({ name, language })) score -= 1_000;
+    else if (isEnglishAudio({ name, language })) score += 1_000;
     if ((attribute(line, 'DEFAULT') ?? '').toUpperCase() === 'YES') score += 100;
     else if ((attribute(line, 'AUTOSELECT') ?? '').toUpperCase() === 'YES') score += 50;
     renditions.push({

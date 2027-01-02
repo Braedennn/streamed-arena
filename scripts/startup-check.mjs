@@ -352,11 +352,7 @@ assert.equal(parsed[0].source.userAgent, 'PlaylistAgent/2.0');
     '@/lib/server/direct/resolve': { resolveDirectSources: async () => ({ sources: [] }) },
     '@/lib/server/direct/probe': { probeCandidate: async () => ({ ok: false }), refusedByProbe: () => false },
     '@/lib/server/media/quality': { automaticQualityAllowed: () => true },
-    '@/lib/server/media/playlist': {
-      isAmericanFootball: () => false,
-      isSpanishAudio: () => false,
-    },
-    '@/lib/server/media/format': { isSpanishLanguage: () => false },
+    '@/lib/server/media/playlist': await import('../lib/server/media/playlist.ts'),
     '@/lib/server/sources/providers': {
       providerFeedSets: async () => ({ first: [], remaining: Promise.resolve([]) }),
       providerFeedsFor: async () => [],
@@ -468,6 +464,25 @@ assert.equal(parsed[0].source.userAgent, 'PlaylistAgent/2.0');
   const backup = await module.exports.resolveMatchSources('backup-football-check');
   assert.equal(backup.sources[0]?.candidate.title, 'NFL Sunday Ticket', 'an offline named station cannot hide a playable event backup');
   assert.equal(backup.sources[0]?.unmeasured, false);
+
+  const nba = { ...coldEvent, id: 'rockets', sport: 'basketball', league: 'NBA', title: 'Dallas Mavericks vs Houston Rockets' };
+  mocks['@/lib/server/board'].espnGameById = async () => ({
+    ...nba, home: { name: 'Houston Rockets' }, away: { name: 'Dallas Mavericks' }, networks: ['beIN Sports 1'],
+  });
+  mocks['@/lib/server/sources/providers'].providerFeedSets = async () => ({
+    first: ['beIN Sports 1 France (mirror player)', 'Backup Stream', nba.title].map((title, index) => ({
+      providerId: 'test', providerLabel: 'Test', event: nba,
+      feed: { title, eventId: nba.id, quality: 'HD', referers: [], manifestUrl: 'https://example.test/' + index },
+    })),
+    remaining: Promise.resolve([]),
+  });
+  mocks['@/lib/server/direct/probe'].probeCandidate = async url => ({
+    ok: true, variants: [{ quality: '1080p' }], latencyMs: 100, edgeAgeSeconds: 4, mediaSequence: 100,
+    audioLanguage: url.endsWith('/1') ? 'fra' : 'eng',
+  });
+  const rockets = await module.exports.resolveMatchSources('espn_basketball_nba_401910239');
+  assert.equal(rockets.sources.length, 1, 'French commentary is excluded from startup and fallback');
+  assert.equal(rockets.sources[0].candidate.title, nba.title);
 }
 
 console.log('startup selection and AK47 checks passed');

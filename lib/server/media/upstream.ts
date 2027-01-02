@@ -21,6 +21,7 @@
 // the end of the game.
 
 import { providerReferers } from '@/lib/server/provider';
+import { requiresEnglish } from '@/lib/server/media/playlist';
 import { isProviderMatch, resolveManifestUrl, resolveServers, type ResolvedServer } from '@/lib/server/streamfree';
 import {
   currentUpstream,
@@ -128,6 +129,7 @@ export function upstreamOf(source: ResolvedSource): ChannelUpstream | null {
 
   return {
     serverId: `source-${source.id}`,
+    englishOnly: requiresEnglish(candidate.sport, candidate.league, candidate.eventId),
     videoOnly: source.videoOnly,
     manifestUrl: candidate.manifestUrl,
     audio: candidate.audio,

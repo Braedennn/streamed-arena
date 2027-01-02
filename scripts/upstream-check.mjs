@@ -625,6 +625,7 @@ try {
   });
   let rescuePersonal = false;
   const mediaUpstream = await loadMediaModule('lib/server/media/upstream.ts', {
+    '@/lib/server/media/playlist': playlist,
     '@/lib/server/provider': { providerReferers: () => [''] },
     '@/lib/server/streamfree': {
       isProviderMatch: () => false,

@@ -25,8 +25,9 @@
 import { upstreamBuffer, upstreamText } from '@/lib/server/upstream';
 import {
   audioRendition,
-  isAmericanFootball,
-  isSpanishAudio,
+  requiresEnglish,
+  nonEnglishAudio,
+  nonEnglishLanguage,
   parsePlaylist,
   parseVariants,
   qualityOf,
@@ -58,7 +59,6 @@ import {
 import { refreshUpstream, rescueMatch, rotateUpstream, tokenExpiryMs } from '@/lib/server/media/upstream';
 import { watcherCount } from '@/lib/server/media/watchers';
 import {
-  isSpanishLanguage,
   looksLikeAudio,
   looksLikeMedia,
   primaryAudioLanguage,
@@ -264,13 +264,14 @@ async function fetchSegment(
       }
       return null;
     }
-    if (!channel.slot.endsWith('-audio') && isAmericanFootball(channel.streamKey)) {
+    if (!channel.slot.endsWith('-audio') && !upstream?.audio &&
+      (upstream?.englishOnly || requiresEnglish(channel.streamKey))) {
       const language = primaryAudioLanguage(media);
-      if (isSpanishLanguage(language)) {
-        debugSegment(channel, segment, `the feed has Spanish commentary (${language})`);
+      if (nonEnglishLanguage(language)) {
+        debugSegment(channel, segment, `the feed has Non-English commentary (${language})`);
         if (upstream?.serverId && currentUpstream(channel)?.serverId === upstream.serverId) {
           channel.rejected.add(upstream.serverId);
-          channel.lastError = 'Spanish commentary feed skipped';
+          channel.lastError = 'Non-English commentary feed skipped';
           if (!rotateUpstream(channel, true)) channel.state = 'warming';
         }
         return null;
@@ -764,19 +765,15 @@ export async function ingestOnce(channel: MediaChannel): Promise<void> {
       return;
     }
   }
+  if (separateAudio && (upstream.englishOnly || requiresEnglish(channel.streamKey)) && nonEnglishAudio(separateAudio)) {
+    debugManifest(channel, 'the feed only carries Non-English commentary');
+    channel.mediaUri = null;
+    channel.rejected.add(serverId);
+    channel.lastError = 'Non-English commentary feed skipped';
+    if (!rotateUpstream(channel, true)) channel.state = 'warming';
+    return;
+  }
   if (master) {
-    if (
-      separateAudio &&
-      isAmericanFootball(channel.streamKey) &&
-      isSpanishAudio(separateAudio)
-    ) {
-      debugManifest(channel, 'the feed only carries Spanish commentary');
-      channel.mediaUri = null;
-      channel.rejected.add(serverId);
-      channel.lastError = 'Spanish commentary feed skipped';
-      if (!rotateUpstream(channel, true)) channel.state = 'warming';
-      return;
-    }
     // Remember the association after the master itself has been left behind
     // for its selected media playlist. The next poll reads only that media
     // playlist, so without this it would detach the audio on its second pass.

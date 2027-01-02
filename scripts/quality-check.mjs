@@ -6,6 +6,10 @@ import {
   buildLocalMasterPlaylist,
   buildLocalPlaylist,
   isAmericanFootball,
+  requiresEnglish,
+  foreignStation,
+  nonEnglishAudio,
+  nonEnglishLanguage,
   isSpanishAudio,
   parsePlaylist,
   parseVariants,
@@ -135,6 +139,19 @@ assert.equal(isSpanishAudio({ name: 'English', language: 'eng' }), false);
 assert.equal(isAmericanFootball('BYU Cougars vs Indiana Hoosiers', 'espn_football_college-football_401874295'), true);
 assert.equal(isAmericanFootball('ncaaf — indiana vs brigham young', 'ncaaf'), true);
 assert.equal(isAmericanFootball('Arsenal vs Chelsea', 'soccer'), false);
+assert.equal(requiresEnglish('espn_basketball_nba_401910239'), true);
+assert.equal(requiresEnglish('NBA Basketball'), true);
+assert.equal(requiresEnglish('soccer'), false);
+assert.equal(foreignStation('beIN Sports 1 France (mirror player)'), true);
+assert.equal(foreignStation('5 STARS Israel HD'), true);
+assert.equal(foreignStation('beIN Sports English 2'), false);
+assert.equal(foreignStation('NBA League Pass'), false);
+for (const language of ['fr-FR', 'fra', 'fre', 'es', 'por', 'ara', 'heb']) {
+  assert.equal(nonEnglishLanguage(language), true);
+}
+for (const language of [undefined, 'und', 'eng', 'en-US']) assert.equal(nonEnglishLanguage(language), false);
+assert.equal(nonEnglishAudio({ name: 'Français' }), true);
+assert.equal(nonEnglishAudio({ name: 'Audio 1' }), false);
 
 // Minimal PAT + PMT transport packets with an AAC stream language descriptor.
 const makePatPacket = () => {

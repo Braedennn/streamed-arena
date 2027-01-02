@@ -31,8 +31,7 @@ import { providerMatchName } from '@/lib/server/streamfree';
 import { resolveDirectSources } from '@/lib/server/direct/resolve';
 import { probeCandidate, refusedByProbe } from '@/lib/server/direct/probe';
 import { automaticQualityAllowed } from '@/lib/server/media/quality';
-import { isAmericanFootball, isSpanishAudio } from '@/lib/server/media/playlist';
-import { isSpanishLanguage } from '@/lib/server/media/format';
+import { requiresEnglish, nonEnglishAudio, nonEnglishLanguage, foreignStation } from '@/lib/server/media/playlist';
 import { providerFeedSets, providerMatchById, providerMatchesForMatch } from '@/lib/server/sources/providers';
 import { preferNamedBroadcasts } from '@/lib/server/sources/broadcast';
 import { isEmbedPage } from '@/lib/server/sources/providers/embed';
@@ -282,6 +281,9 @@ function providerCandidatesOf(
   // stations ("ESPN USA" or "TSN3"), while STRMfree names its feed after the
   // match; comparing across providers would discard STRMfree for not calling
   // itself ESPN. Each provider keeps its own fallback when no station matches.
+  // Remove incompatible stations before a named network can hide the backups.
+  feeds = feeds.filter(({ event, feed }) =>
+    !requiresEnglish(event.sport, event.league, event.title, feed.title) || !foreignStation(feed.title || ''));
   const selected = [...new Set(feeds.map((candidate) => candidate.providerId))].flatMap((providerId) => {
     const group = feeds.filter((candidate) => candidate.providerId === providerId);
     const named = preferNamedBroadcasts(
@@ -298,17 +300,8 @@ function providerCandidatesOf(
       Number(Boolean(b.feed.manifestUrl)) - Number(Boolean(a.feed.manifestUrl)));
   });
 
-  const foreignCommentaryStation = /\b(deportes|espanol|spanish|latino|latina|univision|telemundo|france|francais|brazil|brasil|portugal|portuguese|deutsch|german|italiano|italian|arabic|turkish|russian|polish|dutch|swedish|norwegian|danish|finnish|greek|japanese|korean|chinese)\b/i;
-
   for (const candidate of selected) {
     const feed = candidate.feed;
-    if (
-      isAmericanFootball(candidate.event.sport, candidate.event.league, candidate.event.title, feed.title) &&
-      foreignCommentaryStation.test(feed.title || '')
-    ) {
-      trace(`skipped foreign-language commentary station ${feed.title}`);
-      continue;
-    }
     // The page of a feed the app has to open for itself. It is a door when
     // the page is one the app's own browser is allowed to open.
     const page =
@@ -419,11 +412,17 @@ async function measure(
   candidates: readonly SourceCandidate[],
   onMeasured?: (source: ResolvedSource) => void,
   signal?: AbortSignal,
-  options: { readonly rejectSpanishAudio?: boolean } = {},
+  options: { readonly englishOnly?: boolean } = {},
 ): Promise<ResolvedSource[]> {
   const results: ResolvedSource[] = [];
   const isFallback = (candidate: SourceCandidate) => candidate.providerId === 'api:ak47live';
-  const eligible = candidates.filter((candidate) => isFallback(candidate) || automaticQualityAllowed(candidate.quality));
+  const needsEnglish = (candidate: SourceCandidate) => options.englishOnly === true ||
+    requiresEnglish(candidate.sport, candidate.league, candidate.title, candidate.eventId);
+  const eligible = candidates.filter(candidate => {
+    if (needsEnglish(candidate) && (foreignStation(candidate.title) ||
+      (candidate.audio && nonEnglishAudio(candidate.audio)))) return false;
+    return isFallback(candidate) || automaticQualityAllowed(candidate.quality);
+  });
   if (eligible.length === 0) return results;
 
   // The feeds that are not measured are still doors of the match. They are
@@ -445,12 +444,7 @@ async function measure(
         if (index >= toProbe.length) return;
         const candidate = toProbe[index];
         if (!candidate) return;
-        const rejectSpanish = options.rejectSpanishAudio === true ||
-          isAmericanFootball(candidate.sport, candidate.league, candidate.title, candidate.eventId);
-        if (rejectSpanish && candidate.audio && isSpanishAudio(candidate.audio)) {
-          trace(`skipped Spanish commentary feed ${candidate.providerId} ${candidate.title}`);
-          continue;
-        }
+        const englishOnly = needsEnglish(candidate);
 
         // The provider's own player: there is nothing to fetch and nothing to
         // measure - the feed is inside the provider's page. It is still
@@ -510,8 +504,9 @@ async function measure(
             if (!isFallback(candidate)) results.push(unmeasuredOf(candidate));
             continue;
           }
-          if (probe.ok && rejectSpanish && isSpanishLanguage(probe.audioLanguage)) {
-            trace(`skipped Spanish commentary feed ${candidate.providerId} ${candidate.title} (${probe.audioLanguage})`);
+          const audio = probe.variants[0]?.audio ?? candidate.audio;
+          if (probe.ok && englishOnly && (audio ? nonEnglishAudio(audio) : nonEnglishLanguage(probe.audioLanguage))) {
+            trace(`skipped Non-English commentary feed ${candidate.providerId} ${candidate.title} (${probe.audioLanguage})`);
             continue;
           }
           trace(
@@ -679,11 +674,11 @@ async function addLaterFeeds(
   store: Map<string, CacheEntry>,
   feeds: readonly ProviderFeedCandidate[],
   networks: readonly string[],
-  rejectSpanishAudio = false,
+  englishOnly = false,
 ): Promise<void> {
   const candidates = providerCandidatesOf(feeds, networks);
   if (candidates.length === 0) return;
-  const measured = await measure(candidates, undefined, undefined, { rejectSpanishAudio });
+  const measured = await measure(candidates, undefined, undefined, { englishOnly });
   mergeLaterSources(streamKey, store, measured);
 }
 
@@ -802,7 +797,7 @@ async function buildMatchSources(
       });
       trace(`${streamKey}: AK47 matched candidates=${candidates.length}`);
       const measured = await measure(candidates, undefined, signal, {
-        rejectSpanishAudio: isAmericanFootball(
+        englishOnly: requiresEnglish(
           game?.sport,
           game?.league,
           game?.category,
@@ -857,7 +852,7 @@ async function buildNativeMatchSources(
 ): Promise<SourceResolution> {
   const resolved = entry.resolution.sources as ResolvedSource[];
   const { strict, game, providerName } = context;
-  const americanFootball = isAmericanFootball(
+  const englishOnly = requiresEnglish(
     game?.sport,
     game?.league,
     game?.category,
@@ -901,7 +896,7 @@ async function buildNativeMatchSources(
     });
     const freeBackup = freeChannels.then(async (candidates) => {
       mergeLaterSources(streamKey, store, await measure(candidates, onMeasured, undefined, {
-        rejectSpanishAudio: americanFootball,
+        englishOnly,
       }));
     });
     const backups = Promise.all([directBackup, freeBackup]).then(() => undefined);
@@ -915,7 +910,7 @@ async function buildNativeMatchSources(
     const { first, remaining } = await providerFeedSets(matches);
     const firstCandidates = providerCandidatesOf(first, networks);
     const firstMeasured = firstCandidates.length > 0
-      ? await measure(firstCandidates, onMeasured, undefined, { rejectSpanishAudio: americanFootball })
+      ? await measure(firstCandidates, onMeasured, undefined, { englishOnly })
       : [];
     appendSources(resolved, firstMeasured);
     const firstPlayable = firstMeasured.some((source) => !source.unmeasured);
@@ -927,14 +922,14 @@ async function buildNativeMatchSources(
     if (firstPlayable) {
       void remaining.then((rest) => {
         if (rest.length === 0) return;
-        void addLaterFeeds(streamKey, store, rest, networks, americanFootball);
+        void addLaterFeeds(streamKey, store, rest, networks, englishOnly);
       });
     } else {
       const rest = await remaining;
       if (rest.length > 0) {
         const restCandidates = providerCandidatesOf(rest, networks);
         appendSources(resolved, await measure(restCandidates, onMeasured, undefined, {
-          rejectSpanishAudio: americanFootball,
+          englishOnly,
         }));
       }
     }

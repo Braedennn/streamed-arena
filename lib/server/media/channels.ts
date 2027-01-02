@@ -16,6 +16,7 @@ export type ChannelState = 'warming' | 'ready' | 'error';
 
 /** One way of reaching the media behind a channel. */
 export interface ChannelUpstream {
+  readonly englishOnly?: boolean;
   /** The server the app resolved it: "<slot>-<quality>-<backend>". */
   readonly serverId: string;
   readonly videoOnly?: boolean;

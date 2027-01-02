@@ -23,8 +23,7 @@ import {
   type DirectCandidate,
 } from '@/lib/server/direct/carriers';
 import { probeCandidate } from '@/lib/server/direct/probe';
-import { isAmericanFootball, isSpanishAudio, type PlaylistAudio } from '@/lib/server/media/playlist';
-import { isSpanishLanguage } from '@/lib/server/media/format';
+import { requiresEnglish, nonEnglishAudio, nonEnglishLanguage, foreignStation, type PlaylistAudio } from '@/lib/server/media/playlist';
 
 const PAGE_TIMEOUT_MS = 8_000;
 const CACHE_TTL_MS = 10_000;
@@ -292,7 +291,7 @@ async function resolve(matchId: string): Promise<DirectResolution> {
     );
   }
 
-  const rejectSpanish = isAmericanFootball(
+  const englishOnly = requiresEnglish(
     matchId,
     game.sport,
     game.league,
@@ -302,10 +301,10 @@ async function resolve(matchId: string): Promise<DirectResolution> {
   const sources: DirectSource[] = [];
   for (const { candidate, probe } of probes) {
     if (!probe.ok) continue;
-    if (rejectSpanish && isSpanishLanguage(probe.audioLanguage)) continue;
+    if (englishOnly && foreignStation(candidate.title)) continue;
     const age = Number.isFinite(probe.edgeAgeSeconds) ? probe.edgeAgeSeconds : 30;
     for (const variant of probe.variants) {
-      if (rejectSpanish && variant.audio && isSpanishAudio(variant.audio)) continue;
+      if (englishOnly && (variant.audio ? nonEnglishAudio(variant.audio) : nonEnglishLanguage(probe.audioLanguage))) continue;
       sources.push({
         carrierId: candidate.carrierId,
         carrierLabel: candidate.carrierLabel,

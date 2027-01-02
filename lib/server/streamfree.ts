@@ -43,8 +43,8 @@ import type { BroadcastFacts } from '@/lib/broadcasters';
 import { isCollegeFootball, isSkycastFeed, isSkycastMatchup, skycastGames } from '@/lib/server/espn-watch';
 import { approveOrigin } from '@/lib/server/origins';
 import { channelIdFor } from '@/lib/server/media/channels';
-import { isSpanishLanguage, looksLikeMedia, primaryAudioLanguage } from '@/lib/server/media/format';
-import { isAmericanFootball } from '@/lib/server/media/playlist';
+import { looksLikeMedia, primaryAudioLanguage } from '@/lib/server/media/format';
+import { requiresEnglish, nonEnglishLanguage } from '@/lib/server/media/playlist';
 import { advertisementReason } from '@/lib/server/media/ad';
 import {
   MIRROR_HOST,
@@ -1314,7 +1314,7 @@ export async function resolveServers(streamKey: string): Promise<ResolvedPool> {
   // may not have switched the match on yet, and the feed behind the door is
   // the right one all the same. The server reads it again and again, and the
   // game plays the moment the door answers.
-  const rejectSpanishAudio = isAmericanFootball(
+  const englishOnly = requiresEnglish(
     streamKey,
     board.view.category,
     board.view.league,
@@ -1325,7 +1325,7 @@ export async function resolveServers(streamKey: string): Promise<ResolvedPool> {
     if (!entry) continue;
     const { candidate, probe } = entry;
     if (probe.ok && !probe.alive) continue;
-    if (rejectSpanishAudio && probe.audioLanguage && isSpanishLanguage(probe.audioLanguage)) continue;
+    if (englishOnly && probe.audioLanguage && nonEnglishLanguage(probe.audioLanguage)) continue;
     const alive = probe.ok && probe.alive;
     const edgeAgeSeconds = alive ? edgeAgeFor(probe) : Number.NaN;
     const id = `${candidate.slot}-${candidate.quality}-${candidate.backend}`;
